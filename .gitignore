@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+.next/
+docs/
+nginx/
+node_modules/
+.pnpm-store/
+*.tsbuildinfo
+npm-debug.log*
+pnpm-debug.log*

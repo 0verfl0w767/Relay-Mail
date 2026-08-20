@@ -1,0 +1,10 @@
+packages:
+  - "."
+
+onlyBuiltDependencies:
+  - sharp
+
+confirmModulesPurge: false
+nodeLinker: hoisted
+allowBuilds:
+  sharp: true
