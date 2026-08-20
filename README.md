@@ -6,7 +6,7 @@ Relay는 기존 Roundcube Webmail을 대체하기 위한 Next.js 기반 Webmail 
 
 ## 현재 구현된 기능
 
-- 반응형 3단 메일 화면과 모바일 레이아웃
+- 반응형 3단 메일 화면, 접을 수 있는 메일 목록과 모바일 레이아웃
 - IMAP 서버 전체 검색, 50개 단위 페이지 이동, 필터, 중요 표시, 읽음/읽지 않음
 - 답장·전체답장·전달과 `In-Reply-To`/`References` 스레드 헤더
 - 첨부파일 드래그 앤 드롭 업로드, 스트리밍 다운로드, 첨부 포함 전달
@@ -18,7 +18,7 @@ Relay는 기존 Roundcube Webmail을 대체하기 위한 Next.js 기반 Webmail 
 - 이동 작업 실행 취소, 폴더별 상황에 맞는 작업 버튼과 아이콘 툴팁
 - 모바일 폴더 메뉴와 `/` 검색 단축키
 - IMAP 계정 인증과 실제 폴더/메일 목록 조회 API
-- 메일 본문 MIME 파싱과 HTML 정화
+- 메일 본문 MIME 파싱, 안전 보기와 사용자 선택형 이미지 포함 원본 형식 보기
 - SMTP 메일 발송 후 IMAP 보낸편지함 저장
 - Redis 기반 로그인 세션과 AES-256-GCM 자격증명 암호화
 - Docker Compose와 Nginx 운영 설정 예제
@@ -52,6 +52,13 @@ cp .env.example .env
 ```
 
 생성된 `.env` 파일을 열어 실제 환경에 맞게 값을 수정합니다. `.env`에는 비밀번호와 secret이 들어가므로 Git에 커밋하면 안 됩니다.
+
+화면에 표시되는 서비스 이름과 문구도 배포 환경마다 바꿀 수 있습니다. 변경 후 애플리케이션을 다시 시작하면 로그인 화면, 상단바, 브라우저 제목과 공유 이미지에 함께 반영됩니다.
+
+```env
+WEBMAIL_NAME=Example Mail
+WEBMAIL_TAGLINE=Your private webmail
+```
 
 ## 2. 메일 서버 정보 설정
 
@@ -89,7 +96,7 @@ node -e "console.log(require('crypto').randomBytes(48).toString('base64url'))"
 출력된 값을 `.env`의 `SESSION_SECRET`에 입력합니다. 이 값이 변경되면 기존 로그인 세션은 모두 무효화됩니다.
 예시 파일의 안내 문구를 그대로 사용하면 안 되며, 실제 생성 결과는 최소 32자 이상이어야 합니다.
 
-운영에서는 `REDIS_URL`을 반드시 설정하세요. 이 값을 생략하면 단일 프로세스 메모리에 세션을 저장하므로 서버 재시작 시 전부 로그아웃되고, 여러 프로세스 간에 로그인 상태가 공유되지 않습니다.
+운영에서는 `REDIS_URL`을 반드시 설정하세요. 운영 빌드에서 이 값을 생략하면 안전하지 않은 메모리 세션으로 대체하지 않고 요청을 거부합니다. 개발 환경에서만 Redis 없이 단일 프로세스 메모리 저장소를 사용할 수 있습니다.
 
 ## 4-A. npm으로 운영 실행하기
 
@@ -140,6 +147,8 @@ docker compose logs -f webmail
 ```
 
 Docker 환경에서는 보안을 위해 Webmail 포트가 `127.0.0.1:3001`에만 열립니다. 외부 서비스는 Nginx를 통해 HTTPS로 연결하는 구성을 권장합니다.
+
+[`nginx/webmail.conf`](nginx/webmail.conf)는 Webmail만 노출하는 일반 예시입니다. 적용하기 전에 `mail.example.com`과 Let's Encrypt 인증서 경로를 실제 도메인으로 바꾸고 `nginx -t`로 설정을 검사하세요. 관리 페이지나 다른 서비스가 필요하다면 Webmail 설정에 그대로 합치기보다 별도 호스트와 접근 정책을 두는 것을 권장합니다.
 
 ## 5. 실제 메일 연결 확인 순서
 

@@ -1,6 +1,7 @@
 import type { NextConfig } from "next";
 
 const nextConfig: NextConfig = {
+  agentRules: false,
   poweredByHeader: false,
   reactStrictMode: true,
   async headers() {
@@ -15,6 +16,9 @@ const nextConfig: NextConfig = {
         { key: "Strict-Transport-Security", value: "max-age=31536000; includeSubDomains" },
         { key: "Permissions-Policy", value: "camera=(), microphone=(), geolocation=()" },
       ],
+    }, {
+      source: "/api/mail/messages/:uid/html",
+      headers: [{ key: "X-Frame-Options", value: "SAMEORIGIN" }],
     }, {
       source: "/api/:path*",
       headers: [{ key: "Cache-Control", value: "private, no-store, max-age=0" }],

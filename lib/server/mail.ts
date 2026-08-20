@@ -111,6 +111,85 @@ function attachmentNodes(node?: MessageStructureObject): MessageStructureObject[
   return node.part && (disposition === "attachment" || disposition === "inline" || Boolean(filename)) ? [node, ...children] : children;
 }
 
+const mailColor = /^(?:#[0-9a-f]{3,8}|rgba?\([\d\s.,%]+\)|[a-z]{1,24})(?:\s*!important)?$/i;
+const mailLength = /^(?:auto|0|-?\d+(?:\.\d+)?(?:px|pt|em|rem|%|vh|vw))(?:\s*!important)?$/i;
+const mailBorder = /^(?:none|0|\d+(?:\.\d+)?(?:px|pt)\s+(?:solid|dashed|dotted|double)\s+(?:#[0-9a-f]{3,8}|rgba?\([\d\s.,%]+\)|[a-z]{1,24}))(?:\s*!important)?$/i;
+
+function sanitizeBasicMailHtml(value: string) {
+  return sanitizeHtml(value, {
+    allowedTags: sanitizeHtml.defaults.allowedTags.concat(["table", "thead", "tbody", "tr", "th", "td"]),
+    allowedAttributes: { a: ["href", "title"], td: ["colspan", "rowspan"], th: ["colspan", "rowspan"] },
+    allowedSchemes: ["http", "https", "mailto"],
+    disallowedTagsMode: "discard",
+  });
+}
+
+function sanitizeRichMailHtml(value: string) {
+  const body = sanitizeHtml(value, {
+    allowedTags: sanitizeHtml.defaults.allowedTags.concat(["center", "font", "img", "table", "thead", "tbody", "tfoot", "tr", "th", "td"]),
+    allowedAttributes: {
+      "*": ["align", "dir", "style"],
+      a: ["href", "title", "target", "rel"],
+      font: ["color", "face", "size"],
+      img: ["src", "alt", "title", "width", "height", "loading", "referrerpolicy"],
+      table: ["width", "height", "border", "cellpadding", "cellspacing", "bgcolor"],
+      td: ["width", "height", "colspan", "rowspan", "bgcolor", "valign"],
+      th: ["width", "height", "colspan", "rowspan", "bgcolor", "valign"],
+    },
+    allowedSchemes: ["http", "https", "mailto", "data"],
+    allowedSchemesByTag: { img: ["http", "https", "data"] },
+    allowedStyles: {
+      "*": {
+        color: [mailColor],
+        "background-color": [mailColor],
+        width: [mailLength],
+        "min-width": [mailLength],
+        "max-width": [mailLength],
+        height: [mailLength],
+        "min-height": [mailLength],
+        "max-height": [mailLength],
+        margin: [/^[\d\s.%a-z-]+(?:\s*!important)?$/i],
+        "margin-top": [mailLength],
+        "margin-right": [mailLength],
+        "margin-bottom": [mailLength],
+        "margin-left": [mailLength],
+        padding: [/^[\d\s.%a-z-]+(?:\s*!important)?$/i],
+        "padding-top": [mailLength],
+        "padding-right": [mailLength],
+        "padding-bottom": [mailLength],
+        "padding-left": [mailLength],
+        "font-size": [mailLength],
+        "font-family": [/^[\w\s,"'-]{1,120}(?:\s*!important)?$/],
+        "font-weight": [/^(?:normal|bold|[1-9]00)(?:\s*!important)?$/i],
+        "font-style": [/^(?:normal|italic|oblique)(?:\s*!important)?$/i],
+        "line-height": [/^(?:normal|\d+(?:\.\d+)?(?:px|pt|em|rem|%)?)(?:\s*!important)?$/i],
+        "letter-spacing": [mailLength],
+        "text-align": [/^(?:left|right|center|justify)(?:\s*!important)?$/i],
+        "text-decoration": [/^(?:none|underline|line-through)(?:\s*!important)?$/i],
+        "vertical-align": [/^(?:baseline|middle|top|bottom|text-top|text-bottom)(?:\s*!important)?$/i],
+        display: [/^(?:none|block|inline|inline-block|table|table-row|table-cell)(?:\s*!important)?$/i],
+        "border-collapse": [/^(?:collapse|separate)(?:\s*!important)?$/i],
+        "border-spacing": [/^[\d\s.%a-z-]+(?:\s*!important)?$/i],
+        border: [mailBorder],
+        "border-top": [mailBorder],
+        "border-right": [mailBorder],
+        "border-bottom": [mailBorder],
+        "border-left": [mailBorder],
+        "border-radius": [mailLength],
+        overflow: [/^(?:visible|hidden|auto|scroll)(?:\s*!important)?$/i],
+        "white-space": [/^(?:normal|nowrap|pre|pre-wrap|pre-line)(?:\s*!important)?$/i],
+      },
+    },
+    transformTags: {
+      a: (_tagName, attributes) => ({ tagName: "a", attribs: { ...attributes, target: "_blank", rel: "noopener noreferrer" } }),
+      img: (_tagName, attributes) => ({ tagName: "img", attribs: { ...attributes, loading: "lazy", referrerpolicy: "no-referrer" } }),
+    },
+    disallowedTagsMode: "discard",
+  });
+
+  return `<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src http: https: data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'"><style>html{color-scheme:light}body{margin:0;padding:20px;background:#fff;color:#202124;font:14px/1.6 Arial,sans-serif;overflow-wrap:anywhere}img{max-width:100%;height:auto}table{max-width:100%}a{color:#1769d2}</style></head><body>${body}</body></html>`;
+}
+
 function addressText(value: { text?: string } | Array<{ text?: string }> | undefined) {
   return Array.isArray(value) ? value.map((item) => item.text ?? "").filter(Boolean).join(", ") : value?.text ?? "";
 }
@@ -232,18 +311,13 @@ export async function listMessages(session: MailSession, folder: string, page: n
 
 export async function getMessage(session: MailSession, folder: string, uid: number) {
   return withImap(session, async (client) => {
-    const lock = await client.getMailboxLock(folder);
+    const lock = await client.getMailboxLock(folder, { readOnly: true });
     try {
       const message = await client.fetchOne(uid, { source: true, bodyStructure: true }, { uid: true });
       if (!message || !message.source) return null;
       const parsed = await simpleParser(message.source);
       const nodes = attachmentNodes(message.bodyStructure);
-      const html = typeof parsed.html === "string" ? sanitizeHtml(parsed.html, {
-        allowedTags: sanitizeHtml.defaults.allowedTags.concat(["table", "thead", "tbody", "tr", "th", "td"]),
-        allowedAttributes: { a: ["href", "title"], td: ["colspan", "rowspan"], th: ["colspan", "rowspan"] },
-        allowedSchemes: ["http", "https", "mailto"],
-        disallowedTagsMode: "discard",
-      }) : null;
+      const html = typeof parsed.html === "string" ? sanitizeBasicMailHtml(parsed.html) : null;
       const references = Array.isArray(parsed.references) ? parsed.references : parsed.references ? [parsed.references] : [];
       return {
         uid,
@@ -254,6 +328,7 @@ export async function getMessage(session: MailSession, folder: string, uid: numb
         date: parsed.date ?? null,
         text: parsed.text ?? "",
         html,
+        hasHtml: typeof parsed.html === "string",
         messageId: parsed.messageId ?? null,
         inReplyTo: parsed.inReplyTo ?? null,
         references,
@@ -265,6 +340,20 @@ export async function getMessage(session: MailSession, folder: string, uid: numb
         headers: [...parsed.headers].map(([key, value]) => [key, String(value)]),
         attachments: parsed.attachments.map((item, index) => ({ index, part: nodes[index]?.part ?? null, filename: item.filename ?? `attachment-${index + 1}`, contentType: item.contentType, size: item.size, contentId: item.cid })),
       };
+    } finally {
+      lock.release();
+    }
+  });
+}
+
+export async function getRichMessageHtml(session: MailSession, folder: string, uid: number) {
+  return withImap(session, async (client) => {
+    const lock = await client.getMailboxLock(folder, { readOnly: true });
+    try {
+      const message = await client.fetchOne(uid, { source: true }, { uid: true });
+      if (!message || !message.source) return null;
+      const parsed = await simpleParser(message.source);
+      return typeof parsed.html === "string" ? sanitizeRichMailHtml(parsed.html) : null;
     } finally {
       lock.release();
     }
