@@ -67,13 +67,13 @@ SMTP_PORT=587
 SMTP_SECURE=false
 
 # 아이디만 입력했을 때 자동으로 붙일 도메인
-MAIL_DOMAIN=syu.kr
+MAIL_DOMAIN=example.com
 ```
 
 - IMAP 993 포트는 일반적으로 처음부터 TLS를 사용하므로 `IMAP_SECURE=true`입니다.
 - SMTP 587 포트는 일반적으로 STARTTLS를 사용하므로 `SMTP_SECURE=false`입니다.
 - SMTP 465 포트를 사용한다면 일반적으로 `SMTP_SECURE=true`입니다.
-- 로그인 화면은 아이디와 전체 이메일 주소를 모두 허용합니다. `MAIL_DOMAIN=syu.kr`이면 `gildong`과 `gildong@syu.kr` 모두 Dovecot에는 `gildong`으로 인증하고, 화면 표시와 발신 주소에는 `gildong@syu.kr`을 사용합니다.
+- 로그인 화면은 아이디와 전체 이메일 주소를 모두 허용합니다. `MAIL_DOMAIN=example.com`이면 `gildong`과 `gildong@example.com` 모두 Dovecot에는 `gildong`으로 인증하고, 화면 표시와 발신 주소에는 `gildong@example.com`을 사용합니다.
 - 사설 인증서를 사용 중이라도 운영 환경에서 `IMAP_TLS_REJECT_UNAUTHORIZED=false`로 두는 것은 권장하지 않습니다. 신뢰할 수 있는 CA 인증서를 먼저 구성하세요.
 
 Docker 컨테이너에서 호스트 서버의 메일 서비스에 연결할 때 `127.0.0.1`은 컨테이너 자신을 의미합니다. Windows/macOS Docker Desktop에서는 보통 `host.docker.internal`을 사용하고, Linux에서는 실제 호스트 IP 또는 별도 Docker 네트워크 구성이 필요합니다.
