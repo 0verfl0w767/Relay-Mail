@@ -7,7 +7,7 @@ const targetSchema = z.object({
   folder: z.string().min(1).max(255),
 });
 
-const frameCsp = "default-src 'none'; img-src http: https: data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox";
+const frameCsp = "default-src 'none'; img-src http: https: data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; sandbox allow-popups allow-popups-to-escape-sandbox";
 const frameHeaders = {
   "Cache-Control": "private, no-store, max-age=0",
   "Content-Security-Policy": frameCsp,
