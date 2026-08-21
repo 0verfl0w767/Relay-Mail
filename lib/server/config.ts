@@ -9,6 +9,7 @@ const envSchema = z.object({
   IMAP_SECURE: booleanValue.default(true),
   IMAP_TLS_REJECT_UNAUTHORIZED: booleanValue.default(true),
   MAIL_DOMAIN: z.string().trim().min(1).regex(/^(?=.{1,253}$)(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,63}$/),
+  MAIL_AUTH_AUTHSERV_ID: z.string().trim().max(253).optional(),
   SMTP_HOST: z.string().min(1),
   SMTP_PORT: z.coerce.number().int().positive().default(587),
   SMTP_SECURE: booleanValue.default(false),

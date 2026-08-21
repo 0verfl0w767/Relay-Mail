@@ -34,6 +34,13 @@ type MessageAttachment = {
   size: number;
   contentId?: string;
 };
+type MailAuthenticationStatus = "pass" | "fail" | "softfail" | "neutral" | "none" | "temperror" | "permerror" | "policy" | "unknown";
+type MailAuthentication = {
+  spf: MailAuthenticationStatus;
+  dkim: MailAuthenticationStatus;
+  dmarc: MailAuthenticationStatus;
+  source: string | null;
+};
 type MessageDetail = {
   uid: number;
   subject: string;
@@ -52,6 +59,7 @@ type MessageDetail = {
   toAddresses: string[];
   ccAddresses: string[];
   bccAddresses: string[];
+  authentication: MailAuthentication;
   attachments: MessageAttachment[];
 };
 type StoredAttachment = {
@@ -141,6 +149,38 @@ function sizeText(bytes: number) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+const authenticationStatusLabel: Record<MailAuthenticationStatus, string> = {
+  pass: "통과",
+  fail: "실패",
+  softfail: "부분 실패",
+  neutral: "중립",
+  none: "없음",
+  temperror: "일시 오류",
+  permerror: "영구 오류",
+  policy: "정책 제한",
+  unknown: "확인 안 됨",
+};
+
+function authenticationTone(status: MailAuthenticationStatus) {
+  if (status === "pass") return "pass";
+  if (status === "fail") return "fail";
+  if (status === "softfail" || status === "temperror" || status === "permerror" || status === "policy") return "warning";
+  return "unknown";
+}
+
+function MailAuthenticationBadges({ authentication }: { authentication: MailAuthentication }) {
+  return <span className="mail-auth-badges" aria-label="메일 인증 결과">
+    {(["spf", "dkim", "dmarc"] as const).map((method) => {
+      const status = authentication[method];
+      const label = authenticationStatusLabel[status];
+      const source = authentication.source ? ` · 판정 서버: ${authentication.source}` : " · 신뢰할 수 있는 판정 결과가 없습니다.";
+      return <span key={method} className={`mail-auth-badge ${authenticationTone(status)}`} title={`${method.toUpperCase()} ${label}${source}`}>
+        <span>{method.toUpperCase()}</span><strong>{label}</strong>
+      </span>;
+    })}
+  </span>;
 }
 
 function subjectWithPrefix(subject: string, prefix: "Re" | "Fwd") {
@@ -607,7 +647,7 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
       {currentKind !== "archive" && currentKind !== "trash" && currentKind !== "drafts" && archivePath ? <IconButton label="보관" onClick={() => void performMailboxAction([selected.uid], "archive", "보관했습니다.")}><Archive size={18} /></IconButton> : null}
       {currentKind !== "junk" && currentKind !== "trash" && currentKind !== "drafts" && currentKind !== "sent" && junkPath ? <IconButton label="스팸으로 이동" onClick={() => void performMailboxAction([selected.uid], "spam", "스팸함으로 옮겼습니다.")}><ShieldAlert size={18} /></IconButton> : null}
       {currentKind === "trash" ? <IconButton label="영구삭제" onClick={() => void permanentlyDelete([selected.uid])}><Trash2 size={18} /></IconButton> : trashPath ? <IconButton label="휴지통으로 이동" onClick={() => void performMailboxAction([selected.uid], "delete", "휴지통으로 옮겼습니다.")}><Trash2 size={18} /></IconButton> : null}
-    </div><div><IconButton label="읽지 않음으로 표시" onClick={() => void updateSelected("unread")}><Mail size={18} /></IconButton><IconButton label={selected.starred ? "중요 표시 해제" : "중요 표시"} onClick={() => void updateSelected(selected.starred ? "unstar" : "star")}><Star size={18} fill={selected.starred ? "currentColor" : "none"} /></IconButton></div></div><div className="reader-content"><span className="eyebrow">{currentFolder ? folderLabel(currentFolder) : "메일"}</span><h2>{detail.subject}</h2><div className="sender-line"><span className="sender-avatar sky">{initials(selected.sender)}</span><div><strong>{selected.sender}</strong><p>{detail.from} · {detail.to || "나에게"}</p></div><time>{formatDate(detail.date, true)}</time></div>{detail.html ? <div className="mail-body rich-mail-body" dangerouslySetInnerHTML={{ __html: detail.html }} /> : <div className="mail-body">{detail.text.split(/\n{2,}/).map((paragraph, index) => <p key={index}>{paragraph}</p>)}</div>}{detail.attachments.map((attachment) => attachment.part ? <a className="attachment-card" key={attachment.index} href={`/api/mail/messages/${selected.uid}/attachments/${encodeURIComponent(attachment.part)}?folder=${encodeURIComponent(folderPath)}`} download={attachment.filename}><span><Paperclip size={18} /></span><span><strong>{attachment.filename}</strong><small>{sizeText(attachment.size)} · {attachment.contentType}</small></span><Download size={16} /></a> : <div className="attachment-card" key={attachment.index}><span><Paperclip size={18} /></span><span><strong>{attachment.filename}</strong><small>{sizeText(attachment.size)} · 다운로드 정보 없음</small></span></div>)}<div className="reader-actions"><button onClick={() => openReply("reply")}><Reply size={15} />답장</button><button onClick={() => openReply("replyAll")}><ReplyAll size={15} />전체답장</button><button onClick={() => openReply("forward")}><Forward size={15} />전달</button></div></div></> : <div className="empty-reader"><Mail size={28} /><p>읽을 메일을 선택하세요.</p></div>}</article>
+    </div><div><IconButton label="읽지 않음으로 표시" onClick={() => void updateSelected("unread")}><Mail size={18} /></IconButton><IconButton label={selected.starred ? "중요 표시 해제" : "중요 표시"} onClick={() => void updateSelected(selected.starred ? "unstar" : "star")}><Star size={18} fill={selected.starred ? "currentColor" : "none"} /></IconButton></div></div><div className="reader-content"><span className="eyebrow">{currentFolder ? folderLabel(currentFolder) : "메일"}</span><h2>{detail.subject}</h2><div className="sender-line"><span className="sender-avatar sky">{initials(selected.sender)}</span><div><div className="sender-name-row"><strong>{selected.sender}</strong><MailAuthenticationBadges authentication={detail.authentication} /></div><p>{detail.from} · {detail.to || "나에게"}</p></div><time>{formatDate(detail.date, true)}</time></div>{detail.html ? <div className="mail-body rich-mail-body" dangerouslySetInnerHTML={{ __html: detail.html }} /> : <div className="mail-body">{detail.text.split(/\n{2,}/).map((paragraph, index) => <p key={index}>{paragraph}</p>)}</div>}{detail.attachments.map((attachment) => attachment.part ? <a className="attachment-card" key={attachment.index} href={`/api/mail/messages/${selected.uid}/attachments/${encodeURIComponent(attachment.part)}?folder=${encodeURIComponent(folderPath)}`} download={attachment.filename}><span><Paperclip size={18} /></span><span><strong>{attachment.filename}</strong><small>{sizeText(attachment.size)} · {attachment.contentType}</small></span><Download size={16} /></a> : <div className="attachment-card" key={attachment.index}><span><Paperclip size={18} /></span><span><strong>{attachment.filename}</strong><small>{sizeText(attachment.size)} · 다운로드 정보 없음</small></span></div>)}<div className="reader-actions"><button onClick={() => openReply("reply")}><Reply size={15} />답장</button><button onClick={() => openReply("replyAll")}><ReplyAll size={15} />전체답장</button><button onClick={() => openReply("forward")}><Forward size={15} />전달</button></div></div></> : <div className="empty-reader"><Mail size={28} /><p>읽을 메일을 선택하세요.</p></div>}</article>
 
     {toast ? <div className="toast" role="status"><Check size={16} /><span>{toast.message}</span>{toast.undo ? <button onClick={() => { const action = toast.undo; setToast(null); void action?.(); }}><RotateCcw size={14} />실행 취소</button> : null}</div> : null}
   </main>;

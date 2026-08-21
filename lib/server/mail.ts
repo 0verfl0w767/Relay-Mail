@@ -7,6 +7,7 @@ import nodemailer from "nodemailer";
 import sanitizeHtml from "sanitize-html";
 import { getServerConfig } from "./config";
 import { logger } from "./logger";
+import { parseMailAuthentication } from "./mail-auth";
 import type { MailSession } from "./session";
 
 const ARCHIVE_NAMES = ["Archive", "Archives", "INBOX.Archive", "INBOX/Archive", "보관함"];
@@ -312,6 +313,8 @@ export async function getMessage(session: MailSession, folder: string, uid: numb
       const nodes = attachmentNodes(message.bodyStructure);
       const html = typeof parsed.html === "string" ? sanitizeRichMailBody(parsed.html) : null;
       const references = Array.isArray(parsed.references) ? parsed.references : parsed.references ? [parsed.references] : [];
+      const config = getServerConfig();
+      const trustedAuthServerId = config.MAIL_AUTH_AUTHSERV_ID?.trim() || config.IMAP_HOST;
       return {
         uid,
         subject: parsed.subject ?? "(No subject)",
@@ -330,7 +333,7 @@ export async function getMessage(session: MailSession, folder: string, uid: numb
         toAddresses: addressValues(parsed.to),
         ccAddresses: addressValues(parsed.cc),
         bccAddresses: addressValues(parsed.bcc),
-        headers: [...parsed.headers].map(([key, value]) => [key, String(value)]),
+        authentication: parseMailAuthentication(parsed.headers, trustedAuthServerId),
         attachments: parsed.attachments.map((item, index) => ({ index, part: nodes[index]?.part ?? null, filename: item.filename ?? `attachment-${index + 1}`, contentType: item.contentType, size: item.size, contentId: item.cid })),
       };
     } finally {
