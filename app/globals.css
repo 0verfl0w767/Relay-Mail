@@ -81,6 +81,9 @@ kbd { min-width: 24px; padding: 3px 7px; border: 1px solid var(--border-strong);
 .nav-item { position: relative; width: 100%; min-height: 42px; display: flex; align-items: center; gap: 11px; padding: 0 12px; border: 0; border-radius: 10px; background: transparent; color: var(--text-secondary); font-size: 12px; font-weight: 550; cursor: pointer; transition: background .15s ease, color .15s ease; }
 .nav-item:hover { background: var(--bg); color: var(--text); }
 .nav-item.active { background: var(--blue-soft); color: var(--blue); font-weight: 700; }
+.nav-item.placeholder { cursor: default; }
+.nav-item.placeholder:hover { background: transparent; color: var(--text-secondary); }
+.nav-item.placeholder.active, .nav-item.placeholder.active:hover { background: var(--blue-soft); color: var(--blue); }
 .nav-item b { min-width: 23px; margin-left: auto; padding: 2px 7px; border-radius: 99px; background: var(--blue); color: #fff; font-size: 9px; text-align: center; }
 /* Message list */
 .message-list { min-width: 0; overflow-y: auto; border-right: 1px solid var(--border); background: var(--bg); scrollbar-width: thin; scrollbar-color: #cbd5e1 transparent; }

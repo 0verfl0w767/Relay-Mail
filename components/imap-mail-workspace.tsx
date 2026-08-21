@@ -10,6 +10,14 @@ import {
 import { useRouter } from "next/navigation";
 
 const PAGE_SIZE = 50;
+const FOLDER_PLACEHOLDERS: Folder[] = [
+  { path: "INBOX", name: "Inbox", specialUse: "\\Inbox", total: 0, unread: 0 },
+  { path: "Sent", name: "Sent", specialUse: "\\Sent", total: 0, unread: 0 },
+  { path: "Drafts", name: "Drafts", specialUse: "\\Drafts", total: 0, unread: 0 },
+  { path: "Archive", name: "Archive", specialUse: "\\Archive", total: 0, unread: 0 },
+  { path: "Junk", name: "Junk", specialUse: "\\Junk", total: 0, unread: 0 },
+  { path: "Trash", name: "Trash", specialUse: "\\Trash", total: 0, unread: 0 },
+];
 type Filter = "all" | "unread" | "attachment";
 type ComposeMode = "new" | "reply" | "replyAll" | "forward" | "draft";
 type MessageAction = "read" | "unread" | "star" | "unstar" | "delete" | "archive" | "spam" | "restore" | "deletePermanent";
@@ -249,6 +257,7 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
   const [mobileMenu, setMobileMenu] = useState(false);
   const [mobileSearch, setMobileSearch] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(true);
+  const [folderStatusPending, setFolderStatusPending] = useState(false);
   const [messageListCollapsed, setMessageListCollapsed] = useState(false);
   const [selectedUids, setSelectedUids] = useState<Set<number>>(() => new Set());
   const searchInput = useRef<HTMLInputElement>(null);
@@ -287,23 +296,35 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
     }
   }, [handleUnauthorized]);
 
-  const loadFolders = useCallback(async () => {
-    setError("");
+  const loadFolderStatuses = useCallback(async () => {
     try {
       const response = await fetch("/api/mail/folders", { cache: "no-store" });
+      if (handleUnauthorized(response) || !response.ok) return;
+      const body = await response.json() as { folders: Folder[] };
+      setFolders(body.folders);
+    } catch {
+      // Folder names and messages are already usable; counts can retry on refresh.
+    }
+  }, [handleUnauthorized]);
+
+  const loadFolders = useCallback(async (progressive = false) => {
+    setError("");
+    try {
+      const response = await fetch(progressive ? "/api/mail/folders?status=false" : "/api/mail/folders", { cache: "no-store" });
       if (handleUnauthorized(response)) return;
       if (!response.ok) throw new Error("메일함을 불러오지 못했습니다.");
       const body = await response.json() as { folders: Folder[] };
       setFolders(body.folders);
       const inbox = body.folders.find((item) => folderKind(item) === "inbox") ?? body.folders[0];
       if (inbox) setFolderPath((current) => current || inbox.path);
+      if (progressive) setFolderStatusPending(true);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "메일함을 불러오지 못했습니다.");
       setLoading(false);
     }
   }, [handleUnauthorized]);
 
-  useEffect(() => { void loadFolders(); }, [loadFolders]);
+  useEffect(() => { void loadFolders(true); }, [loadFolders]);
   useEffect(() => {
     try {
       setMessageListCollapsed(window.localStorage.getItem("webmail:message-list-collapsed") === "1");
@@ -316,6 +337,12 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
     const timer = window.setTimeout(() => void loadMessages(folderPath, 1, query), query ? 350 : 0);
     return () => window.clearTimeout(timer);
   }, [folderPath, loadMessages, query]);
+
+  useEffect(() => {
+    if (!folderStatusPending || loading || !folderPath) return;
+    setFolderStatusPending(false);
+    void loadFolderStatuses();
+  }, [folderPath, folderStatusPending, loadFolderStatuses, loading]);
 
   useEffect(() => {
     viewRef.current = { folderPath, page, query };
@@ -344,6 +371,7 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
   const visibleMessages = useMemo(() => messages.filter((message) => filter === "all" || (filter === "unread" && message.unread) || (filter === "attachment" && message.hasAttachment)), [filter, messages]);
   const selected = messages.find((message) => message.uid === selectedUid) ?? null;
   const currentFolder = folders.find((item) => item.path === folderPath);
+  const displayedFolders = folders.length ? folders : FOLDER_PLACEHOLDERS;
   const currentKind = folderKind(currentFolder);
   const inboxPath = folders.find((item) => folderKind(item) === "inbox")?.path;
   const archivePath = folders.find((item) => folderKind(item) === "archive")?.path;
@@ -618,7 +646,7 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
     {mobileMenu ? <button className="mobile-menu-backdrop" aria-label="메뉴 닫기" onClick={() => setMobileMenu(false)} /> : null}
     <aside className={`sidebar ${mobileMenu ? "mobile-open" : ""}`}>
       <button className="compose-button" onClick={() => { newComposer(); setMobileMenu(false); }}><PenLine size={18} /> 새 메일</button>
-      <nav aria-label="메일함"><p className="nav-label">메일함</p>{folders.map((item) => { const Icon = folderIcon(item); return <button key={item.path} className={folderPath === item.path ? "nav-item active" : "nav-item"} onClick={() => { setFolderPath(item.path); setMobileReader(false); setMobileMenu(false); }}><Icon size={17} /><span>{folderLabel(item)}</span>{item.unread ? <b>{item.unread}</b> : null}</button>; })}</nav>
+      <nav aria-label="메일함" aria-busy={!folders.length}><p className="nav-label">메일함</p>{displayedFolders.map((item) => { const Icon = folderIcon(item); const placeholder = !folders.length; const active = folderPath === item.path || (placeholder && folderKind(item) === "inbox"); return <button key={item.path} disabled={placeholder} className={`nav-item${active ? " active" : ""}${placeholder ? " placeholder" : ""}`} onClick={() => { setFolderPath(item.path); setMobileReader(false); setMobileMenu(false); }}><Icon size={17} /><span>{folderLabel(item)}</span>{item.unread ? <b>{item.unread}</b> : null}</button>; })}</nav>
     </aside>
 
     <section id="message-list" className="message-list" aria-label="메일 목록">

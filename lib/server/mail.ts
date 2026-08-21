@@ -1,7 +1,7 @@
 import "server-only";
 
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { ImapFlow, type MessageStructureObject } from "imapflow";
+import { ImapFlow, type ListResponse, type MessageStructureObject } from "imapflow";
 import { simpleParser } from "mailparser";
 import nodemailer from "nodemailer";
 import sanitizeHtml from "sanitize-html";
@@ -16,6 +16,13 @@ const JUNK_NAMES = ["Junk", "Spam", "INBOX.Junk", "INBOX/Junk", "스팸", "스�
 const SENT_NAMES = ["Sent", "Sent Messages", "Sent Mail", "INBOX.Sent", "INBOX/Sent", "보낸편지함"];
 const TRASH_NAMES = ["Trash", "INBOX.Trash", "INBOX/Trash", "휴지통"];
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+const SPECIAL_MAILBOXES = [
+  { specialUse: "\\Archive" as const, candidates: ARCHIVE_NAMES, fallback: "Archive" },
+  { specialUse: "\\Drafts" as const, candidates: DRAFT_NAMES, fallback: "Drafts" },
+  { specialUse: "\\Junk" as const, candidates: JUNK_NAMES, fallback: "Junk" },
+  { specialUse: "\\Sent" as const, candidates: SENT_NAMES, fallback: "Sent" },
+  { specialUse: "\\Trash" as const, candidates: TRASH_NAMES, fallback: "Trash" },
+];
 
 export type MessageAction = "read" | "unread" | "star" | "unstar" | "delete" | "archive" | "spam" | "restore" | "deletePermanent";
 type UndoMovePayload = { account: string; source: string; destination: string; uids: number[]; expiresAt: number };
@@ -193,6 +200,18 @@ function addressValues(value: { value?: Array<{ address?: string }> } | Array<{ 
   return values.map((item) => item.address ?? "").filter(Boolean);
 }
 
+function findSpecialMailbox(
+  folders: ListResponse[],
+  specialUse: "\\Archive" | "\\Drafts" | "\\Junk" | "\\Sent" | "\\Trash",
+  candidates: string[],
+) {
+  const special = folders.find((folder) => folder.specialUse?.toLowerCase() === specialUse.toLowerCase());
+  if (special) return special.path;
+  const candidateSet = new Set(candidates.map((value) => value.toLowerCase()));
+  const named = folders.find((folder) => candidateSet.has(folder.path.toLowerCase()) || candidateSet.has(folder.name.toLowerCase()));
+  return named?.path;
+}
+
 async function resolveSpecialMailbox(
   client: ImapFlow,
   specialUse: "\\Archive" | "\\Drafts" | "\\Junk" | "\\Sent" | "\\Trash",
@@ -200,11 +219,8 @@ async function resolveSpecialMailbox(
   fallback: string,
 ) {
   const folders = await client.list();
-  const special = folders.find((folder) => folder.specialUse?.toLowerCase() === specialUse.toLowerCase());
-  if (special) return special.path;
-  const candidateSet = new Set(candidates.map((value) => value.toLowerCase()));
-  const named = folders.find((folder) => candidateSet.has(folder.path.toLowerCase()) || candidateSet.has(folder.name.toLowerCase()));
-  if (named) return named.path;
+  const existing = findSpecialMailbox(folders, specialUse, candidates);
+  if (existing) return existing;
   await client.mailboxCreate(fallback);
   return fallback;
 }
@@ -236,22 +252,24 @@ function verifyUndoMove(session: MailSession, token: string): UndoMovePayload {
   return value as UndoMovePayload;
 }
 
-export async function listFolders(session: MailSession) {
+export async function listFolders(session: MailSession, includeStatus = true) {
   return withImap(session, async (client) => {
-    for (const mailbox of [
-      { specialUse: "\\Archive" as const, candidates: ARCHIVE_NAMES, fallback: "Archive" },
-      { specialUse: "\\Drafts" as const, candidates: DRAFT_NAMES, fallback: "Drafts" },
-      { specialUse: "\\Junk" as const, candidates: JUNK_NAMES, fallback: "Junk" },
-      { specialUse: "\\Sent" as const, candidates: SENT_NAMES, fallback: "Sent" },
-      { specialUse: "\\Trash" as const, candidates: TRASH_NAMES, fallback: "Trash" },
-    ]) {
-      try {
-        await resolveSpecialMailbox(client, mailbox.specialUse, mailbox.candidates, mailbox.fallback);
-      } catch (error) {
-        logger.warn({ error, event: "mailbox_ensure_failed", mailbox: mailbox.fallback, account: session.email }, "Could not ensure special mailbox");
+    const listOptions = includeStatus ? { statusQuery: { messages: true, unseen: true } } as const : undefined;
+    let folders = await client.list(listOptions);
+    const missingMailboxes = SPECIAL_MAILBOXES.filter((mailbox) => !findSpecialMailbox(folders, mailbox.specialUse, mailbox.candidates));
+
+    if (missingMailboxes.length) {
+      for (const mailbox of missingMailboxes) {
+        try {
+          await client.mailboxCreate(mailbox.fallback);
+        } catch (error) {
+          logger.warn({ error, event: "mailbox_ensure_failed", mailbox: mailbox.fallback, account: session.email }, "Could not ensure special mailbox");
+        }
       }
+      folders = await client.list(listOptions);
     }
-    return (await client.list({ statusQuery: { messages: true, unseen: true } }))
+
+    return folders
       .filter((folder) => !folder.flags.has("\\Noselect"))
       .map((folder) => ({ path: folder.path, name: folder.name, specialUse: folder.specialUse ?? null, total: folder.status?.messages ?? 0, unread: folder.status?.unseen ?? 0 }));
   });
