@@ -1,11 +1,11 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useId, useMemo, useRef, useState, type ButtonHTMLAttributes, type DragEvent } from "react";
+import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useMemo, useRef, useState, type ButtonHTMLAttributes, type ClipboardEvent, type DragEvent, type FormEvent } from "react";
 import {
-  Archive, ArrowLeft, Check, ChevronLeft, ChevronRight, Download,
+  Archive, ArrowLeft, Bold, Check, ChevronLeft, ChevronRight, Download,
   Forward, Inbox, LoaderCircle, LogOut, Mail, MailCheck, Menu, Paperclip, PenLine,
-  PanelLeftClose, PanelLeftOpen, RefreshCw, Reply, ReplyAll, RotateCcw, Save, Search, Send, ShieldAlert, ShieldCheck,
-  SlidersHorizontal, Star, Trash2, X,
+  PanelLeftClose, PanelLeftOpen, RefreshCw, Reply, ReplyAll, RotateCcw, Save, Search, Send, ShieldAlert,
+  Italic, Link2, List as ListIcon, ListOrdered, Quote, RemoveFormatting, SlidersHorizontal, Star, Trash2, Underline, X,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 
@@ -63,6 +63,7 @@ type StoredAttachment = {
   size?: number;
 };
 type DraftReference = { folder: string; uid: number };
+type OriginalMessage = { from: string; to: string; cc: string; sent: string; subject: string; text: string; html: string | null };
 type ToastState = { message: string; undo?: () => Promise<void> };
 type ActionResult = { undoToken?: string };
 type ComposerSeed = {
@@ -73,10 +74,12 @@ type ComposerSeed = {
   bcc: string[];
   subject: string;
   message: string;
+  messageHtml?: string;
   inReplyTo?: string;
   references?: string[];
   attachments?: StoredAttachment[];
   draft?: DraftReference;
+  original?: OriginalMessage;
 };
 
 const tones = ["coral", "sage", "ink", "gold", "sky"] as const;
@@ -156,9 +159,24 @@ function uniqueAddresses(addresses: string[], excluded: string[] = []) {
   });
 }
 
-function quoteText(text: string) {
-  return text.split("\n").map((line) => `> ${line}`).join("\n");
+function originalMessageText(original: OriginalMessage) {
+  return `-----Original Message-----\nFrom: ${original.from}\nTo: ${original.to}\nCc: ${original.cc}\nSent: ${original.sent}\nSubject: ${original.subject}\n\n${original.text}`;
 }
+
+function escapeHtml(value: string) {
+  return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#039;");
+}
+
+function plainTextHtml(message: string) {
+  return `<div style="white-space:pre-wrap">${escapeHtml(message)}</div>`;
+}
+
+function composedHtml(messageHtml: string, original: OriginalMessage) {
+  const body = original.html ?? `<div style="white-space:pre-wrap">${escapeHtml(original.text)}</div>`;
+  return `${messageHtml}<br><div style="margin-top:20px;border-top:1px solid #d8dee8;padding-top:18px"><div style="margin-bottom:12px;font-weight:600">-----Original Message-----</div><div><strong>From:</strong> ${escapeHtml(original.from)}</div><div><strong>To:</strong> ${escapeHtml(original.to)}</div><div><strong>Cc:</strong> ${escapeHtml(original.cc)}</div><div><strong>Sent:</strong> ${escapeHtml(original.sent)}</div><div><strong>Subject:</strong> ${escapeHtml(original.subject)}</div><div style="margin-top:20px">${body}</div></div>`;
+}
+
+type ComposerHandle = { close: () => Promise<boolean> };
 
 function attachmentReferences(folder: string, uid: number, attachments: MessageAttachment[]) {
   return attachments.filter((item): item is MessageAttachment & { part: string } => Boolean(item.part)).map((item) => ({
@@ -192,9 +210,9 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
   const [mobileSearch, setMobileSearch] = useState(false);
   const [filtersOpen, setFiltersOpen] = useState(true);
   const [messageListCollapsed, setMessageListCollapsed] = useState(false);
-  const [showRichHtml, setShowRichHtml] = useState(true);
   const [selectedUids, setSelectedUids] = useState<Set<number>>(() => new Set());
   const searchInput = useRef<HTMLInputElement>(null);
+  const composerRef = useRef<ComposerHandle>(null);
   const toastTimer = useRef<number | null>(null);
   const viewRef = useRef({ folderPath: "", page: 1, query: "" });
 
@@ -327,6 +345,7 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
     if (!detail || !selected) return;
     const timestamp = formatDate(detail.date, true);
     const references = uniqueAddresses([...detail.references, ...(detail.messageId ? [detail.messageId] : [])]);
+    const original = { from: detail.from, to: detail.to, cc: detail.cc, sent: timestamp, subject: detail.subject, text: detail.text, html: detail.html };
     if (mode === "forward") {
       setComposer({
         id: crypto.randomUUID(),
@@ -335,7 +354,8 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
         cc: [],
         bcc: [],
         subject: subjectWithPrefix(detail.subject, "Fwd"),
-        message: `\n\n---------- 전달된 메시지 ----------\n보낸 사람: ${detail.from}\n날짜: ${timestamp}\n제목: ${detail.subject}\n받는 사람: ${detail.to}\n\n${detail.text}`,
+        message: "",
+        original,
         attachments: attachmentReferences(folderPath, selected.uid, detail.attachments),
       });
       return;
@@ -350,14 +370,19 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
       cc,
       bcc: [],
       subject: subjectWithPrefix(detail.subject, "Re"),
-      message: `\n\n${timestamp}, ${detail.from}님이 작성:\n${quoteText(detail.text)}`,
+      message: "",
       inReplyTo: detail.messageId ?? undefined,
       references,
+      original,
     });
   }
 
   async function chooseMessage(message: MessageSummary) {
-    setShowRichHtml(true);
+    if (composer) {
+      const closed = await composerRef.current?.close();
+      if (closed === false) return;
+      setComposer(null);
+    }
     setSelectedUid(message.uid);
     setMobileReader(true);
     setReaderLoading(true);
@@ -384,6 +409,7 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
           bcc: body.message.bccAddresses,
           subject: body.message.subject === "(No subject)" ? "" : body.message.subject,
           message: body.message.text,
+          messageHtml: body.message.html ?? undefined,
           inReplyTo: body.message.inReplyTo ?? undefined,
           references: body.message.references,
           attachments: attachmentReferences(folderPath, message.uid, body.message.attachments),
@@ -574,25 +600,27 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
       <div className="list-pagination"><IconButton label="이전 페이지" tooltipSide="top" disabled={page <= 1 || loading} onClick={() => void loadMessages(folderPath, page - 1, query)}><ChevronLeft size={16} /></IconButton><span>{page} / {maxPage}</span><IconButton label="다음 페이지" tooltipSide="top" disabled={page >= maxPage || loading} onClick={() => void loadMessages(folderPath, page + 1, query)}><ChevronRight size={16} /></IconButton></div>
     </section>
 
-    <article className="reader">{messageListCollapsed ? <IconButton className="reader-list-toggle" label="메일 목록 펼치기" aria-controls="message-list" aria-expanded={false} onClick={toggleMessageList}><PanelLeftOpen size={18} /></IconButton> : null}{composer ? <RealComposer key={composer.id} seed={composer} onClose={() => setComposer(null)} onSent={(sentSaved) => { setComposer(null); refreshCurrent(); flash(sentSaved ? "메일을 보내고 보낸편지함에 저장했습니다." : "메일은 보냈지만 보낸편지함에 저장하지 못했습니다."); }} onDraftSaved={() => { void loadFolders(); if (folderKind(currentFolder) === "drafts") void loadMessages(folderPath, page, query); }} /> : readerLoading ? <div className="empty-reader"><LoaderCircle className="spin" size={28} /><p>메일을 여는 중입니다.</p></div> : selected && detail ? <><div className="reader-toolbar"><div>
+    <article className="reader">{messageListCollapsed ? <IconButton className="reader-list-toggle" label="메일 목록 펼치기" aria-controls="message-list" aria-expanded={false} onClick={toggleMessageList}><PanelLeftOpen size={18} /></IconButton> : null}{composer ? <RealComposer ref={composerRef} key={composer.id} seed={composer} onClose={() => setComposer(null)} onSent={(sentSaved) => { setComposer(null); refreshCurrent(); flash(sentSaved ? "메일을 보내고 보낸편지함에 저장했습니다." : "메일은 보냈지만 보낸편지함에 저장하지 못했습니다."); }} onDraftSaved={() => { void loadFolders(); if (folderKind(currentFolder) === "drafts") void loadMessages(folderPath, page, query); }} /> : readerLoading ? <div className="empty-reader"><LoaderCircle className="spin" size={28} /><p>메일을 여는 중입니다.</p></div> : selected && detail ? <><div className="reader-toolbar"><div>
       <IconButton className="back-button" label="목록으로" onClick={() => setMobileReader(false)}><ArrowLeft size={18} /></IconButton>
       <IconButton label="답장" onClick={() => openReply("reply")}><Reply size={18} /></IconButton><IconButton label="전체 답장" onClick={() => openReply("replyAll")}><ReplyAll size={18} /></IconButton><IconButton label="전달" onClick={() => openReply("forward")}><Forward size={18} /></IconButton>
       {(currentKind === "archive" || currentKind === "trash" || currentKind === "junk") && inboxPath ? <IconButton label={currentKind === "junk" ? "스팸 아님 · 받은편지함으로 이동" : "받은편지함으로 복원"} onClick={() => void performMailboxAction([selected.uid], "restore", "받은편지함으로 옮겼습니다.")}><RotateCcw size={18} /></IconButton> : null}
       {currentKind !== "archive" && currentKind !== "trash" && currentKind !== "drafts" && archivePath ? <IconButton label="보관" onClick={() => void performMailboxAction([selected.uid], "archive", "보관했습니다.")}><Archive size={18} /></IconButton> : null}
       {currentKind !== "junk" && currentKind !== "trash" && currentKind !== "drafts" && currentKind !== "sent" && junkPath ? <IconButton label="스팸으로 이동" onClick={() => void performMailboxAction([selected.uid], "spam", "스팸함으로 옮겼습니다.")}><ShieldAlert size={18} /></IconButton> : null}
       {currentKind === "trash" ? <IconButton label="영구삭제" onClick={() => void permanentlyDelete([selected.uid])}><Trash2 size={18} /></IconButton> : trashPath ? <IconButton label="휴지통으로 이동" onClick={() => void performMailboxAction([selected.uid], "delete", "휴지통으로 옮겼습니다.")}><Trash2 size={18} /></IconButton> : null}
-    </div><div><IconButton label="읽지 않음으로 표시" onClick={() => void updateSelected("unread")}><Mail size={18} /></IconButton><IconButton label={selected.starred ? "중요 표시 해제" : "중요 표시"} onClick={() => void updateSelected(selected.starred ? "unstar" : "star")}><Star size={18} fill={selected.starred ? "currentColor" : "none"} /></IconButton></div></div><div className="reader-content"><span className="eyebrow">{currentFolder ? folderLabel(currentFolder) : "메일"}</span><h2>{detail.subject}</h2><div className="sender-line"><span className="sender-avatar sky">{initials(selected.sender)}</span><div><strong>{selected.sender}</strong><p>{detail.from} · {detail.to || "나에게"}</p></div><time>{formatDate(detail.date, true)}</time></div>{detail.hasHtml ? <div className="privacy-note"><ShieldCheck size={15} /><span>{showRichHtml ? "원본 형식을 격리해서 표시 중입니다. 스크립트와 폼은 차단되며 링크는 새 탭에서 열립니다." : "외부 이미지는 개인정보 보호를 위해 차단됩니다."}</span><button onClick={() => setShowRichHtml((value) => !value)}>{showRichHtml ? "안전 보기" : "원본 형식 보기"}</button></div> : null}{showRichHtml && detail.hasHtml ? <iframe className="mail-frame" title={`${detail.subject} 원본 형식`} sandbox="allow-popups allow-popups-to-escape-sandbox" referrerPolicy="no-referrer" src={`/api/mail/messages/${selected.uid}/html?folder=${encodeURIComponent(folderPath)}`} /> : detail.html ? <div className="mail-body" dangerouslySetInnerHTML={{ __html: detail.html }} /> : <div className="mail-body">{detail.text.split(/\n{2,}/).map((paragraph, index) => <p key={index}>{paragraph}</p>)}</div>}{detail.attachments.map((attachment) => attachment.part ? <a className="attachment-card" key={attachment.index} href={`/api/mail/messages/${selected.uid}/attachments/${encodeURIComponent(attachment.part)}?folder=${encodeURIComponent(folderPath)}`} download={attachment.filename}><span><Paperclip size={18} /></span><span><strong>{attachment.filename}</strong><small>{sizeText(attachment.size)} · {attachment.contentType}</small></span><Download size={16} /></a> : <div className="attachment-card" key={attachment.index}><span><Paperclip size={18} /></span><span><strong>{attachment.filename}</strong><small>{sizeText(attachment.size)} · 다운로드 정보 없음</small></span></div>)}<div className="reader-actions"><button onClick={() => openReply("reply")}><Reply size={15} />답장</button><button onClick={() => openReply("replyAll")}><ReplyAll size={15} />전체답장</button><button onClick={() => openReply("forward")}><Forward size={15} />전달</button></div></div></> : <div className="empty-reader"><Mail size={28} /><p>읽을 메일을 선택하세요.</p></div>}</article>
+    </div><div><IconButton label="읽지 않음으로 표시" onClick={() => void updateSelected("unread")}><Mail size={18} /></IconButton><IconButton label={selected.starred ? "중요 표시 해제" : "중요 표시"} onClick={() => void updateSelected(selected.starred ? "unstar" : "star")}><Star size={18} fill={selected.starred ? "currentColor" : "none"} /></IconButton></div></div><div className="reader-content"><span className="eyebrow">{currentFolder ? folderLabel(currentFolder) : "메일"}</span><h2>{detail.subject}</h2><div className="sender-line"><span className="sender-avatar sky">{initials(selected.sender)}</span><div><strong>{selected.sender}</strong><p>{detail.from} · {detail.to || "나에게"}</p></div><time>{formatDate(detail.date, true)}</time></div>{detail.html ? <div className="mail-body rich-mail-body" dangerouslySetInnerHTML={{ __html: detail.html }} /> : <div className="mail-body">{detail.text.split(/\n{2,}/).map((paragraph, index) => <p key={index}>{paragraph}</p>)}</div>}{detail.attachments.map((attachment) => attachment.part ? <a className="attachment-card" key={attachment.index} href={`/api/mail/messages/${selected.uid}/attachments/${encodeURIComponent(attachment.part)}?folder=${encodeURIComponent(folderPath)}`} download={attachment.filename}><span><Paperclip size={18} /></span><span><strong>{attachment.filename}</strong><small>{sizeText(attachment.size)} · {attachment.contentType}</small></span><Download size={16} /></a> : <div className="attachment-card" key={attachment.index}><span><Paperclip size={18} /></span><span><strong>{attachment.filename}</strong><small>{sizeText(attachment.size)} · 다운로드 정보 없음</small></span></div>)}<div className="reader-actions"><button onClick={() => openReply("reply")}><Reply size={15} />답장</button><button onClick={() => openReply("replyAll")}><ReplyAll size={15} />전체답장</button><button onClick={() => openReply("forward")}><Forward size={15} />전달</button></div></div></> : <div className="empty-reader"><Mail size={28} /><p>읽을 메일을 선택하세요.</p></div>}</article>
 
     {toast ? <div className="toast" role="status"><Check size={16} /><span>{toast.message}</span>{toast.undo ? <button onClick={() => { const action = toast.undo; setToast(null); void action?.(); }}><RotateCcw size={14} />실행 취소</button> : null}</div> : null}
   </main>;
 }
 
-function RealComposer({ seed, onClose, onSent, onDraftSaved }: { seed: ComposerSeed; onClose: () => void; onSent: (sentSaved: boolean) => void; onDraftSaved: () => void }) {
+const RealComposer = forwardRef<ComposerHandle, { seed: ComposerSeed; onClose: () => void; onSent: (sentSaved: boolean) => void; onDraftSaved: () => void }>(function RealComposer({ seed, onClose, onSent, onDraftSaved }, ref) {
   const [to, setTo] = useState(seed.to.join(", "));
   const [cc, setCc] = useState(seed.cc.join(", "));
   const [bcc, setBcc] = useState(seed.bcc.join(", "));
   const [subject, setSubject] = useState(seed.subject);
   const [message, setMessage] = useState(seed.message);
+  const [showCc, setShowCc] = useState(seed.cc.length > 0);
+  const [showBcc, setShowBcc] = useState(seed.bcc.length > 0);
   const [files, setFiles] = useState<File[]>([]);
   const [storedAttachments, setStoredAttachments] = useState<StoredAttachment[]>(seed.attachments ?? []);
   const [draft, setDraft] = useState<DraftReference | undefined>(seed.draft);
@@ -603,13 +631,21 @@ function RealComposer({ seed, onClose, onSent, onDraftSaved }: { seed: ComposerS
   const [status, setStatus] = useState(seed.mode === "draft" ? "임시보관됨" : "");
   const [error, setError] = useState("");
   const fileInput = useRef<HTMLInputElement>(null);
+  const editor = useRef<HTMLDivElement>(null);
+  const messageHtml = useRef(seed.messageHtml ?? (seed.message ? plainTextHtml(seed.message) : ""));
   const revision = useRef(0);
+  const savePromise = useRef<Promise<boolean> | null>(null);
+  const fieldId = useId();
 
   const splitAddresses = useCallback((value: string) => value.split(/[;,]/).map((item) => item.trim()).filter(Boolean), []);
   const markDirty = useCallback(() => {
     revision.current += 1;
     setDirty(true);
     setStatus("저장 대기 중");
+  }, []);
+
+  useEffect(() => {
+    if (editor.current) editor.current.innerHTML = messageHtml.current;
   }, []);
 
   function addFiles(incoming: File[]) {
@@ -623,6 +659,60 @@ function RealComposer({ seed, onClose, onSent, onDraftSaved }: { seed: ComposerS
     markDirty();
   }
 
+  function syncEditor() {
+    if (!editor.current) return;
+    setMessage(editor.current.innerText.replace(/\u00a0/g, " "));
+    messageHtml.current = editor.current.innerHTML;
+    markDirty();
+  }
+
+  function format(command: string, value?: string) {
+    editor.current?.focus();
+    document.execCommand(command, false, value);
+    syncEditor();
+  }
+
+  function addLink() {
+    const selectedText = window.getSelection()?.toString().trim();
+    if (!selectedText) {
+      setError("링크로 만들 텍스트를 먼저 선택해주세요.");
+      return;
+    }
+    const entered = window.prompt("연결할 주소를 입력하세요.", "https://");
+    if (!entered) return;
+    const href = /^[a-z][a-z0-9+.-]*:/i.test(entered) ? entered : `https://${entered}`;
+    if (!/^(https?:|mailto:)/i.test(href)) {
+      setError("http, https 또는 mailto 주소만 사용할 수 있습니다.");
+      return;
+    }
+    setError("");
+    format("createLink", href);
+  }
+
+  function pasteIntoEditor(event: ClipboardEvent<HTMLDivElement>) {
+    const imageItem = Array.from(event.clipboardData.items).find((item) => item.kind === "file" && item.type.startsWith("image/"));
+    const image = imageItem?.getAsFile();
+    if (!image) return;
+    event.preventDefault();
+    if (image.size > 5 * 1024 * 1024) {
+      setError("본문에 붙여넣는 이미지는 5MB까지 가능합니다.");
+      return;
+    }
+    const selection = window.getSelection();
+    const range = selection?.rangeCount ? selection.getRangeAt(0).cloneRange() : null;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (range && selection) {
+        selection.removeAllRanges();
+        selection.addRange(range);
+      }
+      editor.current?.focus();
+      document.execCommand("insertImage", false, String(reader.result));
+      syncEditor();
+    };
+    reader.readAsDataURL(image);
+  }
+
   const buildForm = useCallback(() => {
     const form = new FormData();
     form.set("payload", JSON.stringify({
@@ -630,7 +720,8 @@ function RealComposer({ seed, onClose, onSent, onDraftSaved }: { seed: ComposerS
       cc: splitAddresses(cc),
       bcc: splitAddresses(bcc),
       subject,
-      text: message,
+      text: seed.original ? `${message}${message.trim() ? "\n\n" : ""}${originalMessageText(seed.original)}` : message,
+      html: seed.original ? composedHtml(messageHtml.current || plainTextHtml(message), seed.original) : (messageHtml.current || undefined),
       inReplyTo: seed.inReplyTo,
       references: seed.references,
       attachmentRefs: storedAttachments,
@@ -638,36 +729,44 @@ function RealComposer({ seed, onClose, onSent, onDraftSaved }: { seed: ComposerS
     }));
     for (const file of files) form.append("files", file, file.name);
     return form;
-  }, [bcc, cc, draft, files, message, seed.inReplyTo, seed.references, splitAddresses, storedAttachments, subject, to]);
+  }, [bcc, cc, draft, files, message, seed.inReplyTo, seed.original, seed.references, splitAddresses, storedAttachments, subject, to]);
 
-  const saveDraft = useCallback(async () => {
-    if (saving || sending) return false;
+  const saveDraft = useCallback((): Promise<boolean> => {
+    if (sending) return Promise.resolve(false);
+    if (savePromise.current) return savePromise.current;
     const hasContent = Boolean(to.trim() || cc.trim() || bcc.trim() || subject.trim() || message.trim() || files.length || storedAttachments.length);
-    if (!hasContent) return true;
+    if (!hasContent) return Promise.resolve(true);
     const submittedFiles = files;
     const savedRevision = revision.current;
-    setSaving(true);
-    setError("");
-    setStatus("임시저장 중...");
-    try {
-      const response = await fetch("/api/mail/drafts", { method: "POST", body: buildForm() });
-      if (!response.ok) throw new Error("임시보관함에 저장하지 못했습니다.");
-      const body = await response.json() as { draft: DraftReference & { attachments: StoredAttachment[] } };
-      setDraft({ folder: body.draft.folder, uid: body.draft.uid });
-      setStoredAttachments(body.draft.attachments);
-      setFiles((current) => current.filter((file) => !submittedFiles.includes(file)));
-      if (revision.current === savedRevision) setDirty(false);
-      setStatus("임시보관됨");
-      onDraftSaved();
-      return true;
-    } catch (cause) {
-      setStatus("저장 실패");
-      setError(cause instanceof Error ? cause.message : "임시보관함에 저장하지 못했습니다.");
-      return false;
-    } finally {
-      setSaving(false);
-    }
-  }, [bcc, buildForm, cc, files, message, onDraftSaved, saving, sending, storedAttachments.length, subject, to]);
+    const task = (async () => {
+      setSaving(true);
+      setError("");
+      setStatus("임시저장 중...");
+      try {
+        const response = await fetch("/api/mail/drafts", { method: "POST", body: buildForm() });
+        if (!response.ok) throw new Error("임시보관함에 저장하지 못했습니다.");
+        const body = await response.json() as { draft: DraftReference & { attachments: StoredAttachment[] } };
+        setDraft({ folder: body.draft.folder, uid: body.draft.uid });
+        setStoredAttachments(body.draft.attachments);
+        setFiles((current) => current.filter((file) => !submittedFiles.includes(file)));
+        if (revision.current === savedRevision) setDirty(false);
+        setStatus("임시보관됨");
+        onDraftSaved();
+        return true;
+      } catch (cause) {
+        setStatus("저장 실패");
+        setError(cause instanceof Error ? cause.message : "임시보관함에 저장하지 못했습니다.");
+        return false;
+      } finally {
+        setSaving(false);
+      }
+    })();
+    savePromise.current = task;
+    void task.finally(() => {
+      if (savePromise.current === task) savePromise.current = null;
+    });
+    return task;
+  }, [bcc, buildForm, cc, files, message, onDraftSaved, sending, storedAttachments.length, subject, to]);
 
   useEffect(() => {
     if (!dirty || saving || sending) return;
@@ -675,16 +774,26 @@ function RealComposer({ seed, onClose, onSent, onDraftSaved }: { seed: ComposerS
     return () => window.clearTimeout(timer);
   }, [dirty, saveDraft, saving, sending]);
 
-  async function closeComposer() {
+  async function closeComposer(): Promise<boolean> {
     const hasContent = Boolean(to.trim() || cc.trim() || bcc.trim() || subject.trim() || message.trim() || files.length || storedAttachments.length);
     if (dirty && !hasContent && draft) {
       const params = new URLSearchParams({ folder: draft.folder, uid: String(draft.uid) });
       const response = await fetch(`/api/mail/drafts?${params}`, { method: "DELETE" });
-      if (!response.ok) { setError("빈 임시보관 메일을 삭제하지 못했습니다."); return; }
+      if (!response.ok) { setError("빈 임시보관 메일을 삭제하지 못했습니다."); return false; }
       onDraftSaved();
-    } else if (dirty && !(await saveDraft())) return;
+    } else if (dirty) {
+      let requestedRevision: number;
+      do {
+        requestedRevision = revision.current;
+        if (!(await saveDraft())) return false;
+        await Promise.resolve();
+      } while (revision.current !== requestedRevision);
+    }
     onClose();
+    return true;
   }
+
+  useImperativeHandle(ref, () => ({ close: closeComposer }));
 
   async function submit(event: FormEvent) {
     event.preventDefault();
@@ -702,7 +811,7 @@ function RealComposer({ seed, onClose, onSent, onDraftSaved }: { seed: ComposerS
     }
   }
 
-  function dropFiles(event: DragEvent<HTMLTextAreaElement>) {
+  function dropFiles(event: DragEvent<HTMLDivElement>) {
     event.preventDefault();
     setDragging(false);
     addFiles(Array.from(event.dataTransfer.files));
@@ -711,16 +820,40 @@ function RealComposer({ seed, onClose, onSent, onDraftSaved }: { seed: ComposerS
   const modeLabel = seed.mode === "reply" ? "답장" : seed.mode === "replyAll" ? "전체답장" : seed.mode === "forward" ? "전달" : seed.mode === "draft" ? "임시보관 메일" : "새 메시지";
 
   return <form className="composer" aria-label={modeLabel} onSubmit={submit}>
-    <header><button className="compose-back" type="button" onClick={() => void closeComposer()} aria-label="작성 화면 닫기" title="작성 화면 닫기"><ArrowLeft size={18} /></button><div><span className="compose-status" />{modeLabel}</div></header>
-    <div className="compose-fields">
-      <label><span>받는 사람</span><input autoFocus value={to} onChange={(event) => { setTo(event.target.value); markDirty(); }} placeholder="name@example.com" required /></label>
-      <label><span>참조</span><input value={cc} onChange={(event) => { setCc(event.target.value); markDirty(); }} placeholder="CC" /></label>
-      <label><span>숨은참조</span><input value={bcc} onChange={(event) => { setBcc(event.target.value); markDirty(); }} placeholder="BCC" /></label>
-      <label><span>제목</span><input value={subject} onChange={(event) => { setSubject(event.target.value); markDirty(); }} placeholder="제목을 입력하세요" /></label>
+    <header>
+      <div className="compose-heading"><button className="compose-back" type="button" onClick={() => void closeComposer()} aria-label="작성 화면 닫기" title="작성 화면 닫기"><ArrowLeft size={18} /></button><span className="compose-status" /><strong>{modeLabel}</strong></div>
+      <span className="compose-save-state">{saving ? "저장 중..." : status || "작성 중"}</span>
+    </header>
+    <div className="compose-surface">
+      <div className="compose-fields">
+        <div className="compose-field">
+          <label htmlFor={`${fieldId}-to`}>받는 사람</label>
+          <input id={`${fieldId}-to`} autoFocus value={to} onChange={(event) => { setTo(event.target.value); markDirty(); }} placeholder="이메일 주소 입력" required />
+          <div className="recipient-toggles">{!showCc ? <button type="button" onClick={() => setShowCc(true)}>참조</button> : null}{!showBcc ? <button type="button" onClick={() => setShowBcc(true)}>숨은참조</button> : null}</div>
+        </div>
+        {showCc ? <div className="compose-field"><label htmlFor={`${fieldId}-cc`}>참조</label><input id={`${fieldId}-cc`} value={cc} onChange={(event) => { setCc(event.target.value); markDirty(); }} placeholder="참조할 이메일 주소" /><button className="remove-recipient-field" type="button" aria-label="참조 닫기" onClick={() => { setShowCc(false); setCc(""); markDirty(); }}><X size={14} /></button></div> : null}
+        {showBcc ? <div className="compose-field"><label htmlFor={`${fieldId}-bcc`}>숨은참조</label><input id={`${fieldId}-bcc`} value={bcc} onChange={(event) => { setBcc(event.target.value); markDirty(); }} placeholder="숨은참조할 이메일 주소" /><button className="remove-recipient-field" type="button" aria-label="숨은참조 닫기" onClick={() => { setShowBcc(false); setBcc(""); markDirty(); }}><X size={14} /></button></div> : null}
+        <div className="compose-field subject-field"><label htmlFor={`${fieldId}-subject`}>제목</label><input id={`${fieldId}-subject`} value={subject} onChange={(event) => { setSubject(event.target.value); markDirty(); }} placeholder="제목을 입력하세요" /></div>
+      </div>
+      <div className={`compose-editor ${dragging ? "is-dragging" : ""}`} onDragEnter={() => setDragging(true)} onDragOver={(event) => event.preventDefault()} onDragLeave={() => setDragging(false)} onDrop={dropFiles}>
+        <div className="compose-toolbar" role="toolbar" aria-label="본문 서식">
+          <button type="button" aria-label="굵게" title="굵게" onMouseDown={(event) => event.preventDefault()} onClick={() => format("bold")}><Bold size={15} /></button>
+          <button type="button" aria-label="기울임" title="기울임" onMouseDown={(event) => event.preventDefault()} onClick={() => format("italic")}><Italic size={15} /></button>
+          <button type="button" aria-label="밑줄" title="밑줄" onMouseDown={(event) => event.preventDefault()} onClick={() => format("underline")}><Underline size={15} /></button>
+          <span />
+          <button type="button" aria-label="글머리 기호" title="글머리 기호" onMouseDown={(event) => event.preventDefault()} onClick={() => format("insertUnorderedList")}><ListIcon size={16} /></button>
+          <button type="button" aria-label="번호 목록" title="번호 목록" onMouseDown={(event) => event.preventDefault()} onClick={() => format("insertOrderedList")}><ListOrdered size={16} /></button>
+          <button type="button" aria-label="인용문" title="인용문" onMouseDown={(event) => event.preventDefault()} onClick={() => format("formatBlock", "blockquote")}><Quote size={15} /></button>
+          <span />
+          <button type="button" aria-label="링크 삽입" title="링크 삽입" onMouseDown={(event) => event.preventDefault()} onClick={addLink}><Link2 size={15} /></button>
+          <button type="button" aria-label="서식 지우기" title="서식 지우기" onMouseDown={(event) => event.preventDefault()} onClick={() => format("removeFormat")}><RemoveFormatting size={15} /></button>
+        </div>
+        <div ref={editor} className="compose-rich-input" contentEditable suppressContentEditableWarning role="textbox" aria-multiline="true" data-placeholder="메시지를 작성하세요..." onInput={syncEditor} onPaste={pasteIntoEditor} />
+        {seed.original ? <section className="original-message"><div className="original-message-title">-----Original Message-----</div><dl><div><dt>From:</dt><dd>{seed.original.from}</dd></div><div><dt>To:</dt><dd>{seed.original.to}</dd></div><div><dt>Cc:</dt><dd>{seed.original.cc}</dd></div><div><dt>Sent:</dt><dd>{seed.original.sent}</dd></div><div><dt>Subject:</dt><dd>{seed.original.subject}</dd></div></dl>{seed.original.html ? <div className="mail-body rich-mail-body" dangerouslySetInnerHTML={{ __html: seed.original.html }} /> : <div className="original-message-text">{seed.original.text}</div>}</section> : null}
+      </div>
+      {storedAttachments.length || files.length ? <div className="compose-attachments">{storedAttachments.map((item) => <span key={`${item.folder}-${item.uid}-${item.part}`}><Paperclip size={12} />{item.filename}<button type="button" aria-label={`${item.filename} 제거`} title={`${item.filename} 제거`} onClick={() => { setStoredAttachments((current) => current.filter((attachment) => attachment !== item)); markDirty(); }}><X size={11} /></button></span>)}{files.map((file, index) => <span key={`${file.name}-${file.size}-${index}`}><Paperclip size={12} />{file.name}<button type="button" aria-label={`${file.name} 제거`} title={`${file.name} 제거`} onClick={() => { setFiles((current) => current.filter((_, itemIndex) => itemIndex !== index)); markDirty(); }}><X size={11} /></button></span>)}</div> : null}
+      {error ? <div className="login-error compose-error">{error}</div> : null}
     </div>
-    <textarea className={dragging ? "is-dragging" : ""} value={message} onChange={(event) => { setMessage(event.target.value); markDirty(); }} onDragEnter={() => setDragging(true)} onDragOver={(event) => event.preventDefault()} onDragLeave={() => setDragging(false)} onDrop={dropFiles} placeholder="메시지를 작성하세요..." />
-    {storedAttachments.length || files.length ? <div className="compose-attachments">{storedAttachments.map((item) => <span key={`${item.folder}-${item.uid}-${item.part}`}><Paperclip size={12} />{item.filename}<button type="button" aria-label={`${item.filename} 제거`} title={`${item.filename} 제거`} onClick={() => { setStoredAttachments((current) => current.filter((attachment) => attachment !== item)); markDirty(); }}><X size={11} /></button></span>)}{files.map((file, index) => <span key={`${file.name}-${file.size}-${index}`}><Paperclip size={12} />{file.name}<button type="button" aria-label={`${file.name} 제거`} title={`${file.name} 제거`} onClick={() => { setFiles((current) => current.filter((_, itemIndex) => itemIndex !== index)); markDirty(); }}><X size={11} /></button></span>)}</div> : null}
-    {error ? <div className="login-error compose-error">{error}</div> : null}
-    <footer><div><input ref={fileInput} type="file" multiple hidden onChange={(event) => { addFiles(Array.from(event.target.files ?? [])); event.target.value = ""; }} /><button className="attach-button" type="button" onClick={() => fileInput.current?.click()}><Paperclip size={15} />파일 첨부</button><button className="draft-button" type="button" disabled={saving || sending} onClick={() => void saveDraft()}><Save size={14} />{status || "임시저장"}</button></div><button className="send-button" type="submit" disabled={sending || saving}>{sending ? "보내는 중..." : "보내기"}<Send size={15} /></button></footer>
+    <footer><div><input ref={fileInput} type="file" multiple hidden onChange={(event) => { addFiles(Array.from(event.target.files ?? [])); event.target.value = ""; }} /><button className="attach-button" type="button" onClick={() => fileInput.current?.click()}><Paperclip size={15} />파일 첨부</button><button className="draft-button" type="button" disabled={saving || sending} onClick={() => void saveDraft()}><Save size={14} />임시저장</button></div><button className="send-button" type="submit" disabled={sending || saving}>{sending ? "보내는 중..." : "보내기"}<Send size={15} /></button></footer>
   </form>;
-}
+});

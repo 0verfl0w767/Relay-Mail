@@ -115,17 +115,8 @@ const mailColor = /^(?:#[0-9a-f]{3,8}|rgba?\([\d\s.,%]+\)|[a-z]{1,24})(?:\s*!imp
 const mailLength = /^(?:auto|0|-?\d+(?:\.\d+)?(?:px|pt|em|rem|%|vh|vw))(?:\s*!important)?$/i;
 const mailBorder = /^(?:none|0|\d+(?:\.\d+)?(?:px|pt)\s+(?:solid|dashed|dotted|double)\s+(?:#[0-9a-f]{3,8}|rgba?\([\d\s.,%]+\)|[a-z]{1,24}))(?:\s*!important)?$/i;
 
-function sanitizeBasicMailHtml(value: string) {
+function sanitizeRichMailBody(value: string) {
   return sanitizeHtml(value, {
-    allowedTags: sanitizeHtml.defaults.allowedTags.concat(["table", "thead", "tbody", "tr", "th", "td"]),
-    allowedAttributes: { a: ["href", "title"], td: ["colspan", "rowspan"], th: ["colspan", "rowspan"] },
-    allowedSchemes: ["http", "https", "mailto"],
-    disallowedTagsMode: "discard",
-  });
-}
-
-function sanitizeRichMailHtml(value: string) {
-  const body = sanitizeHtml(value, {
     allowedTags: sanitizeHtml.defaults.allowedTags.concat(["center", "font", "img", "table", "thead", "tbody", "tfoot", "tr", "th", "td"]),
     allowedAttributes: {
       "*": ["align", "dir", "style"],
@@ -176,7 +167,6 @@ function sanitizeRichMailHtml(value: string) {
         "border-bottom": [mailBorder],
         "border-left": [mailBorder],
         "border-radius": [mailLength],
-        overflow: [/^(?:visible|hidden|auto|scroll)(?:\s*!important)?$/i],
         "white-space": [/^(?:normal|nowrap|pre|pre-wrap|pre-line)(?:\s*!important)?$/i],
       },
     },
@@ -186,7 +176,10 @@ function sanitizeRichMailHtml(value: string) {
     },
     disallowedTagsMode: "discard",
   });
+}
 
+function sanitizeRichMailHtml(value: string) {
+  const body = sanitizeRichMailBody(value);
   return `<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src http: https: data:; style-src 'unsafe-inline'; font-src data:; base-uri 'none'; form-action 'none'"><style>html{color-scheme:light}body{margin:0;padding:20px;background:#fff;color:#202124;font:14px/1.6 Arial,sans-serif;overflow-wrap:anywhere}img{max-width:100%;height:auto}table{max-width:100%}a{color:#1769d2}</style></head><body>${body}</body></html>`;
 }
 
@@ -317,7 +310,7 @@ export async function getMessage(session: MailSession, folder: string, uid: numb
       if (!message || !message.source) return null;
       const parsed = await simpleParser(message.source);
       const nodes = attachmentNodes(message.bodyStructure);
-      const html = typeof parsed.html === "string" ? sanitizeBasicMailHtml(parsed.html) : null;
+      const html = typeof parsed.html === "string" ? sanitizeRichMailBody(parsed.html) : null;
       const references = Array.isArray(parsed.references) ? parsed.references : parsed.references ? [parsed.references] : [];
       return {
         uid,
@@ -497,6 +490,7 @@ async function compileMessage(session: MailSession, input: OutgoingMessageInput)
     subject: input.subject,
     text: input.text,
     html: input.html,
+    attachDataUrls: Boolean(input.html),
     inReplyTo: input.inReplyTo,
     references: input.references,
     attachments: attachments.map((item) => ({ filename: item.filename, contentType: item.contentType, content: item.content })),
