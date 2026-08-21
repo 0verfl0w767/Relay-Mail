@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { getServerConfig } from "@/lib/server/config";
-import { authenticateImap } from "@/lib/server/mail";
+import { closeStandaloneImap, connectImap, retainImapConnection } from "@/lib/server/imap-pool";
 import { logger } from "@/lib/server/logger";
 import { assertSameOrigin, checkLoginRateLimit, clientIp } from "@/lib/server/security";
 import { createSession } from "@/lib/server/session";
@@ -80,8 +80,9 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "아이디 또는 이메일 주소 형식을 확인해주세요." }, { status: 400 });
   }
 
+  let imapClient: Awaited<ReturnType<typeof connectImap>>;
   try {
-    await authenticateImap(identity.username, parsed.data.password);
+    imapClient = await connectImap(identity.username, identity.email, parsed.data.password);
   } catch (error) {
     const details = imapErrorDetails(error);
     const temporarilyUnavailable = details.serverResponseCode === "UNAVAILABLE";
@@ -97,9 +98,11 @@ export async function POST(request: Request) {
   }
 
   try {
-    await createSession(identity.username, identity.email, parsed.data.password);
+    const session = await createSession(identity.username, identity.email, parsed.data.password);
+    retainImapConnection(session, imapClient);
     return NextResponse.json({ ok: true });
   } catch (error) {
+    await closeStandaloneImap(imapClient);
     logger.error({ error, event: "login_session_failure" }, "Session creation failed");
     return NextResponse.json({ error: "로그인 세션을 저장하지 못했습니다. 관리자에게 문의해주세요." }, { status: 503 });
   }

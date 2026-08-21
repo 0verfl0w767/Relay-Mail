@@ -6,6 +6,7 @@ import { simpleParser } from "mailparser";
 import nodemailer from "nodemailer";
 import sanitizeHtml from "sanitize-html";
 import { getServerConfig } from "./config";
+import { closeStandaloneImap, connectImap, withImap } from "./imap-pool";
 import { logger } from "./logger";
 import { parseMailAuthentication } from "./mail-auth";
 import type { MailSession } from "./session";
@@ -76,39 +77,6 @@ function withoutBccHeader(rawMessage: Buffer) {
     kept.push(line);
   }
   return Buffer.concat([Buffer.from(`${kept.join(newline)}${newline}${newline}`, "utf8"), rawMessage.subarray(separatorIndex + separatorSize)]);
-}
-
-function imapClient(session: MailSession) {
-  const config = getServerConfig();
-  return new ImapFlow({
-    host: config.IMAP_HOST,
-    port: config.IMAP_PORT,
-    secure: config.IMAP_SECURE,
-    auth: { user: session.username ?? session.email, pass: session.password },
-    tls: { rejectUnauthorized: config.IMAP_TLS_REJECT_UNAUTHORIZED },
-    logger: false,
-  });
-}
-
-export async function withImap<T>(session: MailSession, operation: (client: ImapFlow) => Promise<T>) {
-  const client = imapClient(session);
-  await client.connect();
-  try {
-    return await operation(client);
-  } finally {
-    if (client.usable) await client.logout().catch(() => undefined);
-  }
-}
-
-export async function authenticateImap(username: string, password: string) {
-  await withImap({ username, email: username, password, createdAt: Date.now() }, async () => true);
-}
-
-function hasAttachment(node?: MessageStructureObject): boolean {
-  if (!node) return false;
-  const filename = node.dispositionParameters?.filename ?? node.parameters?.name;
-  if (node.disposition?.toLowerCase() === "attachment" || Boolean(filename)) return true;
-  return node.childNodes?.some((child) => hasAttachment(child)) ?? false;
 }
 
 function attachmentNodes(node?: MessageStructureObject): MessageStructureObject[] {
@@ -300,7 +268,7 @@ export async function listMessages(session: MailSession, folder: string, page: n
       }
 
       const items = [];
-      for await (const message of client.fetch(range, { uid: true, flags: true, envelope: true, internalDate: true, size: true, bodyStructure: true }, { uid: useUid })) {
+      for await (const message of client.fetch(range, { uid: true, flags: true, envelope: true, internalDate: true }, { uid: useUid })) {
         const from = message.envelope?.from?.[0];
         items.push({
           uid: message.uid,
@@ -310,8 +278,6 @@ export async function listMessages(session: MailSession, folder: string, page: n
           receivedAt: message.internalDate,
           unread: !message.flags?.has("\\Seen"),
           starred: message.flags?.has("\\Flagged") ?? false,
-          hasAttachment: hasAttachment(message.bodyStructure),
-          size: message.size ?? 0,
         });
       }
       return { messages: items.reverse(), total };
@@ -607,8 +573,7 @@ export async function removeDraft(session: MailSession, folder: string, uid: num
 }
 
 export async function openAttachmentStream(session: MailSession, folder: string, uid: number, part: string) {
-  const client = imapClient(session);
-  await client.connect();
+  const client = await connectImap(session.username ?? session.email, session.email, session.password);
   const lock = await client.getMailboxLock(folder, { readOnly: true });
   try {
     const result = await client.download(String(uid), part, { uid: true, chunkSize: 64 * 1024 });
@@ -617,7 +582,7 @@ export async function openAttachmentStream(session: MailSession, folder: string,
       if (cleaned) return;
       cleaned = true;
       lock.release();
-      if (client.usable) void client.logout().catch(() => undefined);
+      void closeStandaloneImap(client);
     };
     result.content.once("end", cleanup);
     result.content.once("error", cleanup);
@@ -625,7 +590,7 @@ export async function openAttachmentStream(session: MailSession, folder: string,
     return result;
   } catch (error) {
     lock.release();
-    if (client.usable) await client.logout().catch(() => undefined);
+    await closeStandaloneImap(client);
     throw error;
   }
 }

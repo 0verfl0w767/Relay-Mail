@@ -19,6 +19,7 @@ Relay는 기존 Roundcube Webmail을 대체하기 위한 Next.js 기반 Webmail 
 - 이동 작업 실행 취소, 폴더별 상황에 맞는 작업 버튼과 아이콘 툴팁
 - 모바일 폴더 메뉴와 `/` 검색 단축키
 - IMAP 계정 인증과 실제 폴더/메일 목록 조회 API
+- 세션별 IMAP 연결 재사용과 유휴 연결 자동 종료
 - 메일 본문 MIME 파싱과 정화된 HTML·인라인 이미지·HTTPS 외부 이미지 표시
 - 신뢰한 메일 서버의 SPF·DKIM·DMARC 인증 결과 표시
 - SMTP 메일 발송 후 IMAP 보낸편지함 저장
@@ -70,6 +71,7 @@ WEBMAIL_TAGLINE=Your private webmail
 IMAP_HOST=mail.example.com
 IMAP_PORT=993
 IMAP_SECURE=true
+IMAP_POOL_IDLE_SECONDS=120
 
 SMTP_HOST=mail.example.com
 SMTP_PORT=587
@@ -81,10 +83,11 @@ MAIL_AUTH_AUTHSERV_ID=mail.example.com
 ```
 
 - IMAP 993 포트는 일반적으로 처음부터 TLS를 사용하므로 `IMAP_SECURE=true`입니다.
+- `IMAP_POOL_IDLE_SECONDS` 동안 사용하지 않은 IMAP 연결은 자동으로 종료되며 다음 요청에서 다시 연결합니다.
 - SMTP 587 포트는 일반적으로 STARTTLS를 사용하므로 `SMTP_SECURE=false`입니다.
 - SMTP 465 포트를 사용한다면 일반적으로 `SMTP_SECURE=true`입니다.
 - 로그인 화면은 아이디와 전체 이메일 주소를 모두 허용합니다. `MAIL_DOMAIN=example.com`이면 `gildong`과 `gildong@example.com` 모두 Dovecot에는 `gildong`으로 인증하고, 화면 표시와 발신 주소에는 `gildong@example.com`을 사용합니다.
-- `MAIL_AUTH_AUTHSERV_ID`는 Postfix/Rspamd가 `Authentication-Results`에 기록하는 수신 서버 식별자입니다. 발신자 허용 목록이 아니며, 비워두면 `IMAP_HOST`를 사용합니다. Rspamd가 외부 인증 헤더를 제거한 뒤 추가한 첫 번째 일치 결과 하나만 화면 판정에 사용합니다.
+- `MAIL_AUTH_AUTHSERV_ID`는 Postfix/Rspamd가 `Authentication-Results`에 기록하는 수신 서버 식별자입니다. 발신자 허용 목록이 아니며, 비워두면 `IMAP_HOST`를 사용합니다. 신뢰 ID가 같은 헤더가 여러 개면 SPF·DKIM·DMARC 결과가 가장 완전한 헤더를 화면 판정에 사용합니다.
 - 사설 인증서를 사용 중이라도 운영 환경에서 `IMAP_TLS_REJECT_UNAUTHORIZED=false`로 두는 것은 권장하지 않습니다. 신뢰할 수 있는 CA 인증서를 먼저 구성하세요.
 
 Docker 컨테이너에서 호스트 서버의 메일 서비스에 연결할 때 `127.0.0.1`은 컨테이너 자신을 의미합니다. Windows/macOS Docker Desktop에서는 보통 `host.docker.internal`을 사용하고, Linux에서는 실제 호스트 IP 또는 별도 Docker 네트워크 구성이 필요합니다.

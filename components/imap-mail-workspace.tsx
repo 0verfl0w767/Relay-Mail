@@ -18,7 +18,7 @@ const FOLDER_PLACEHOLDERS: Folder[] = [
   { path: "Junk", name: "Junk", specialUse: "\\Junk", total: 0, unread: 0 },
   { path: "Trash", name: "Trash", specialUse: "\\Trash", total: 0, unread: 0 },
 ];
-type Filter = "all" | "unread" | "attachment";
+type Filter = "all" | "unread";
 type ComposeMode = "new" | "reply" | "replyAll" | "forward" | "draft";
 type MessageAction = "read" | "unread" | "star" | "unstar" | "delete" | "archive" | "spam" | "restore" | "deletePermanent";
 type MailboxMoveAction = "delete" | "archive" | "spam" | "restore";
@@ -31,8 +31,6 @@ type MessageSummary = {
   receivedAt: string | null;
   unread: boolean;
   starred: boolean;
-  hasAttachment: boolean;
-  size: number;
 };
 type MessageAttachment = {
   index: number;
@@ -368,7 +366,7 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
   }, []);
 
-  const visibleMessages = useMemo(() => messages.filter((message) => filter === "all" || (filter === "unread" && message.unread) || (filter === "attachment" && message.hasAttachment)), [filter, messages]);
+  const visibleMessages = useMemo(() => messages.filter((message) => filter === "all" || message.unread), [filter, messages]);
   const selected = messages.find((message) => message.uid === selectedUid) ?? null;
   const currentFolder = folders.find((item) => item.path === folderPath);
   const displayedFolders = folders.length ? folders : FOLDER_PLACEHOLDERS;
@@ -651,7 +649,7 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
 
     <section id="message-list" className="message-list" aria-label="메일 목록">
       <div className="list-heading"><div><h1>{currentFolder ? folderLabel(currentFolder) : "메일함"}</h1><p>{query ? `검색 결과 ${total}개` : `메일 ${total}개`}</p></div><div className="list-actions">{currentKind === "trash" && total > 0 ? <button className="empty-trash-button" onClick={() => void emptyCurrentTrash()}><Trash2 size={14} />휴지통 비우기</button> : null}<IconButton className="collapse-list-button" label="메일 목록 접기" aria-controls="message-list" aria-expanded={true} onClick={toggleMessageList}><PanelLeftClose size={17} /></IconButton><IconButton label="새로고침" onClick={refreshCurrent}><RefreshCw size={17} /></IconButton><IconButton label={filtersOpen ? "필터 숨기기" : "필터 보기"} onClick={() => setFiltersOpen((value) => !value)}><SlidersHorizontal size={17} /></IconButton></div></div>
-      {filtersOpen ? <div className="filter-row">{([["all", "전체"], ["unread", "읽지 않음"], ["attachment", "첨부"]] as const).map(([key, label]) => <button key={key} className={filter === key ? "selected" : ""} onClick={() => setFilter(key)}>{label}</button>)}</div> : null}
+      {filtersOpen ? <div className="filter-row">{([["all", "전체"], ["unread", "읽지 않음"]] as const).map(([key, label]) => <button key={key} className={filter === key ? "selected" : ""} onClick={() => setFilter(key)}>{label}</button>)}</div> : null}
       {visibleMessages.length ? <div className={`selection-toolbar ${selectedUids.size ? "has-selection" : ""}`}>
         <label><input type="checkbox" checked={allVisibleSelected} onChange={toggleVisibleMessages} />{selectedUids.size ? `${selectedUids.size}개 선택` : "현재 목록 선택"}</label>
         {selectedUids.size ? <div className="bulk-actions">
@@ -664,7 +662,7 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
           {currentKind === "trash" ? <IconButton label="영구삭제" tooltipSide="top" onClick={() => void permanentlyDelete([...selectedUids])}><Trash2 size={16} /></IconButton> : trashPath ? <IconButton label="휴지통으로 이동" tooltipSide="top" onClick={() => void performMailboxAction([...selectedUids], "delete", "휴지통으로 옮겼습니다.")}><Trash2 size={16} /></IconButton> : null}
         </div> : null}
       </div> : null}
-      <div className="messages">{loading ? <div className="empty-list"><LoaderCircle className="spin" size={24} /><strong>메일을 불러오는 중입니다</strong></div> : error ? <div className="empty-list"><Mail size={24} /><strong>{error}</strong><button onClick={refreshCurrent}>다시 시도</button></div> : visibleMessages.length ? visibleMessages.map((message, index) => <article key={message.uid} className={`message-card ${selectedUid === message.uid ? "selected" : ""} ${selectedUids.has(message.uid) ? "selected-for-bulk" : ""}`} onClick={() => void chooseMessage(message)} onKeyDown={(event) => { if (event.currentTarget !== event.target) return; if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void chooseMessage(message); } }} tabIndex={0}><input className="message-select" type="checkbox" checked={selectedUids.has(message.uid)} aria-label={`${message.subject} 선택`} onClick={(event) => event.stopPropagation()} onChange={() => toggleMessage(message.uid)} /><span className={`sender-avatar ${tones[index % tones.length]}`}>{initials(message.sender)}</span><div className="message-copy"><div className="message-meta"><strong>{message.sender}</strong><time>{formatDate(message.receivedAt)}</time></div><h2>{message.subject}</h2><p>{message.email}{message.hasAttachment ? ` · 첨부파일 · ${sizeText(message.size)}` : ""}</p></div><IconButton className={`star-button ${message.starred ? "is-starred" : ""}`} label={message.starred ? "중요 표시 해제" : "중요 표시"} tooltipSide="top" onClick={(event) => { event.stopPropagation(); void updateSelected(message.starred ? "unstar" : "star", message); }}><Star size={13} fill={message.starred ? "currentColor" : "none"} /></IconButton>{message.unread ? <span className="unread-dot" /> : null}</article>) : <div className="empty-list"><Mail size={24} /><strong>{query ? "검색 결과가 없습니다" : "메일이 없습니다"}</strong><span>현재 메일함이나 필터를 확인해보세요.</span></div>}</div>
+      <div className="messages">{loading ? <div className="empty-list"><LoaderCircle className="spin" size={24} /><strong>메일을 불러오는 중입니다</strong></div> : error ? <div className="empty-list"><Mail size={24} /><strong>{error}</strong><button onClick={refreshCurrent}>다시 시도</button></div> : visibleMessages.length ? visibleMessages.map((message, index) => <article key={message.uid} className={`message-card ${selectedUid === message.uid ? "selected" : ""} ${selectedUids.has(message.uid) ? "selected-for-bulk" : ""}`} onClick={() => void chooseMessage(message)} onKeyDown={(event) => { if (event.currentTarget !== event.target) return; if (event.key === "Enter" || event.key === " ") { event.preventDefault(); void chooseMessage(message); } }} tabIndex={0}><input className="message-select" type="checkbox" checked={selectedUids.has(message.uid)} aria-label={`${message.subject} 선택`} onClick={(event) => event.stopPropagation()} onChange={() => toggleMessage(message.uid)} /><span className={`sender-avatar ${tones[index % tones.length]}`}>{initials(message.sender)}</span><div className="message-copy"><div className="message-meta"><strong>{message.sender}</strong><time>{formatDate(message.receivedAt)}</time></div><h2>{message.subject}</h2><p>{message.email}</p></div><IconButton className={`star-button ${message.starred ? "is-starred" : ""}`} label={message.starred ? "중요 표시 해제" : "중요 표시"} tooltipSide="top" onClick={(event) => { event.stopPropagation(); void updateSelected(message.starred ? "unstar" : "star", message); }}><Star size={13} fill={message.starred ? "currentColor" : "none"} /></IconButton>{message.unread ? <span className="unread-dot" /> : null}</article>) : <div className="empty-list"><Mail size={24} /><strong>{query ? "검색 결과가 없습니다" : "메일이 없습니다"}</strong><span>현재 메일함이나 필터를 확인해보세요.</span></div>}</div>
       <div className="list-pagination"><IconButton label="이전 페이지" tooltipSide="top" disabled={page <= 1 || loading} onClick={() => void loadMessages(folderPath, page - 1, query)}><ChevronLeft size={16} /></IconButton><span>{page} / {maxPage}</span><IconButton label="다음 페이지" tooltipSide="top" disabled={page >= maxPage || loading} onClick={() => void loadMessages(folderPath, page + 1, query)}><ChevronRight size={16} /></IconButton></div>
     </section>
 

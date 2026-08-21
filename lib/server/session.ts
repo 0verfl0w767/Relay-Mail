@@ -6,7 +6,8 @@ import { getServerConfig } from "./config";
 
 const COOKIE_NAME = "relay_session";
 
-export type MailSession = { username?: string; email: string; password: string; createdAt: number };
+type SessionPayload = { username?: string; email: string; password: string; createdAt: number };
+export type MailSession = SessionPayload & { id: string };
 type StoredSession = { iv: string; tag: string; payload: string; expiresAt: number };
 
 declare global {
@@ -33,20 +34,20 @@ function encryptionKey() {
   return createHash("sha256").update(getServerConfig().SESSION_SECRET, "utf8").digest();
 }
 
-function seal(session: MailSession): StoredSession {
+function seal(session: SessionPayload): StoredSession {
   const iv = randomBytes(12);
   const cipher = createCipheriv("aes-256-gcm", encryptionKey(), iv);
   const payload = Buffer.concat([cipher.update(JSON.stringify(session), "utf8"), cipher.final()]);
   return { iv: iv.toString("base64url"), tag: cipher.getAuthTag().toString("base64url"), payload: payload.toString("base64url"), expiresAt: Date.now() + getServerConfig().SESSION_TTL_SECONDS * 1000 };
 }
 
-function unseal(record: StoredSession): MailSession | null {
+function unseal(record: StoredSession): SessionPayload | null {
   if (record.expiresAt <= Date.now()) return null;
   try {
     const decipher = createDecipheriv("aes-256-gcm", encryptionKey(), Buffer.from(record.iv, "base64url"));
     decipher.setAuthTag(Buffer.from(record.tag, "base64url"));
     const plaintext = Buffer.concat([decipher.update(Buffer.from(record.payload, "base64url")), decipher.final()]);
-    return JSON.parse(plaintext.toString("utf8")) as MailSession;
+    return JSON.parse(plaintext.toString("utf8")) as SessionPayload;
   } catch {
     return null;
   }
@@ -72,9 +73,11 @@ async function deleteRecord(key: string) {
 export async function createSession(username: string, email: string, password: string) {
   const config = getServerConfig();
   const token = randomBytes(32).toString("base64url");
-  await writeRecord(sessionKey(token), JSON.stringify(seal({ username, email, password, createdAt: Date.now() })), config.SESSION_TTL_SECONDS);
+  const payload = { username, email, password, createdAt: Date.now() };
+  await writeRecord(sessionKey(token), JSON.stringify(seal(payload)), config.SESSION_TTL_SECONDS);
   const jar = await cookies();
   jar.set(COOKIE_NAME, token, { httpOnly: true, secure: process.env.NODE_ENV === "production", sameSite: "lax", path: "/", maxAge: config.SESSION_TTL_SECONDS });
+  return { ...payload, id: sessionKey(token) };
 }
 
 export async function getSession(): Promise<MailSession | null> {
@@ -83,9 +86,9 @@ export async function getSession(): Promise<MailSession | null> {
   const raw = await readRecord(sessionKey(token));
   if (!raw) return null;
   try {
-    const session = unseal(JSON.parse(raw) as StoredSession);
-    if (!session) await deleteRecord(sessionKey(token));
-    return session;
+    const payload = unseal(JSON.parse(raw) as StoredSession);
+    if (!payload) await deleteRecord(sessionKey(token));
+    return payload ? { ...payload, id: sessionKey(token) } : null;
   } catch {
     await deleteRecord(sessionKey(token));
     return null;
@@ -95,6 +98,8 @@ export async function getSession(): Promise<MailSession | null> {
 export async function destroySession() {
   const jar = await cookies();
   const token = jar.get(COOKIE_NAME)?.value;
-  if (token) await deleteRecord(sessionKey(token));
+  const id = token ? sessionKey(token) : null;
+  if (id) await deleteRecord(id);
   jar.delete(COOKIE_NAME);
+  return id;
 }
