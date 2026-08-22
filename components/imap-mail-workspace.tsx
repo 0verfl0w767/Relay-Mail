@@ -2,10 +2,10 @@
 
 import { forwardRef, useCallback, useEffect, useId, useImperativeHandle, useMemo, useRef, useState, type ButtonHTMLAttributes, type ClipboardEvent, type DragEvent, type FormEvent } from "react";
 import {
-  Archive, ArrowLeft, Bold, Check, ChevronLeft, ChevronRight, Download,
-  Forward, Inbox, LoaderCircle, LogOut, Mail, MailCheck, Menu, Paperclip, PenLine,
+  Archive, ArrowLeft, Bell, BellOff, Bold, Check, ChevronLeft, ChevronRight, Download, Eye, FileDown,
+  Forward, HardDrive, Inbox, LoaderCircle, LogOut, Mail, MailCheck, Menu, Paperclip, PenLine, Printer,
   PanelLeftClose, PanelLeftOpen, RefreshCw, Reply, ReplyAll, RotateCcw, Save, Search, Send, ShieldAlert,
-  Italic, Link2, List as ListIcon, ListOrdered, Quote, RemoveFormatting, SlidersHorizontal, Star, Trash2, Underline, X,
+  Italic, Link2, List as ListIcon, ListOrdered, Quote, RemoveFormatting, SlidersHorizontal, Star, Trash2, TriangleAlert, Underline, X,
 } from "lucide-react";
 import { useRouter } from "next/navigation";
 
@@ -31,6 +31,9 @@ type MessageSummary = {
   receivedAt: string | null;
   unread: boolean;
   starred: boolean;
+  messageId: string | null;
+  inReplyTo: string | null;
+  threadSubject: string;
 };
 type MessageAttachment = {
   index: number;
@@ -77,6 +80,8 @@ type StoredAttachment = {
   size?: number;
 };
 type DraftReference = { folder: string; uid: number };
+type Contact = { name: string; email: string };
+type MailboxQuota = { storage?: { used: number; limit: number }; messages?: { used: number; limit: number } };
 type OriginalMessage = { from: string; to: string; cc: string; sent: string; subject: string; text: string; html: string | null };
 type ToastState = { message: string; undo?: () => Promise<void> };
 type ActionResult = { undoToken?: string };
@@ -155,6 +160,24 @@ function sizeText(bytes: number) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
+}
+
+function previewableAttachment(contentType: string) {
+  return /^(?:image\/(?:avif|gif|jpeg|png|webp)|application\/pdf|text\/plain)(?:;|$)/i.test(contentType);
+}
+
+function normalizedAddress(value: string) {
+  return value.trim().toLowerCase();
+}
+
+function replyAddressDiffers(message: MessageDetail) {
+  if (!message.replyToAddresses.length || !message.fromAddresses.length) return false;
+  const from = new Set(message.fromAddresses.map(normalizedAddress));
+  return message.replyToAddresses.some((address) => !from.has(normalizedAddress(address)));
+}
+
+function hasAuthenticationRisk(authentication: MailAuthentication) {
+  return [authentication.spf, authentication.dkim, authentication.dmarc].some((status) => ["fail", "softfail", "temperror", "permerror", "policy"].includes(status));
 }
 
 const authenticationStatusLabel: Record<MailAuthenticationStatus, string> = {
@@ -258,9 +281,16 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
   const [folderStatusPending, setFolderStatusPending] = useState(false);
   const [messageListCollapsed, setMessageListCollapsed] = useState(false);
   const [selectedUids, setSelectedUids] = useState<Set<number>>(() => new Set());
+  const [threadMessages, setThreadMessages] = useState<MessageSummary[]>([]);
+  const [contacts, setContacts] = useState<Contact[]>([]);
+  const [contactsLoaded, setContactsLoaded] = useState(false);
+  const [quota, setQuota] = useState<MailboxQuota | null>(null);
+  const [desktopNotifications, setDesktopNotifications] = useState(false);
   const searchInput = useRef<HTMLInputElement>(null);
   const composerRef = useRef<ComposerHandle>(null);
   const toastTimer = useRef<number | null>(null);
+  const eventRefreshTimer = useRef<number | null>(null);
+  const readerRequest = useRef(0);
   const viewRef = useRef({ folderPath: "", page: 1, query: "" });
 
   const handleUnauthorized = useCallback((response: Response) => {
@@ -270,13 +300,16 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
     return true;
   }, [router]);
 
-  const loadMessages = useCallback(async (path: string, nextPage = 1, search = "") => {
+  const loadMessages = useCallback(async (path: string, nextPage = 1, search = "", background = false) => {
     if (!path) return;
-    setLoading(true);
-    setError("");
-    setSelectedUid(null);
-    setDetail(null);
-    setSelectedUids(new Set());
+    if (!background) {
+      setLoading(true);
+      setError("");
+      setSelectedUid(null);
+      setDetail(null);
+      setThreadMessages([]);
+      setSelectedUids(new Set());
+    }
     try {
       const params = new URLSearchParams({ folder: path, page: String(nextPage), limit: String(PAGE_SIZE) });
       if (search.trim()) params.set("q", search.trim());
@@ -288,11 +321,35 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
       setTotal(body.total);
       setPage(body.page);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "메일 목록을 불러오지 못했습니다.");
+      if (!background) setError(cause instanceof Error ? cause.message : "메일 목록을 불러오지 못했습니다.");
     } finally {
-      setLoading(false);
+      if (!background) setLoading(false);
     }
   }, [handleUnauthorized]);
+
+  const loadQuota = useCallback(async () => {
+    try {
+      const response = await fetch("/api/mail/quota", { cache: "no-store" });
+      if (handleUnauthorized(response) || !response.ok) return;
+      const body = await response.json() as { quota: MailboxQuota | null };
+      setQuota(body.quota);
+    } catch {
+      // QUOTA support is optional and should not block the mailbox UI.
+    }
+  }, [handleUnauthorized]);
+
+  const loadContacts = useCallback(async () => {
+    if (contactsLoaded) return;
+    try {
+      const response = await fetch("/api/mail/contacts", { cache: "no-store" });
+      if (handleUnauthorized(response) || !response.ok) return;
+      const body = await response.json() as { contacts: Contact[] };
+      setContacts(body.contacts);
+      setContactsLoaded(true);
+    } catch {
+      // Address completion is optional; manual recipient entry remains available.
+    }
+  }, [contactsLoaded, handleUnauthorized]);
 
   const loadFolderStatuses = useCallback(async () => {
     try {
@@ -322,12 +379,17 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
     }
   }, [handleUnauthorized]);
 
-  useEffect(() => { void loadFolders(true); }, [loadFolders]);
+  useEffect(() => { void loadFolders(true); void loadQuota(); }, [loadFolders, loadQuota]);
+  useEffect(() => {
+    if (composer) void loadContacts();
+  }, [composer, loadContacts]);
   useEffect(() => {
     try {
       setMessageListCollapsed(window.localStorage.getItem("webmail:message-list-collapsed") === "1");
+      setDesktopNotifications("Notification" in window && Notification.permission === "granted" && window.localStorage.getItem("webmail:desktop-notifications") !== "0");
     } catch {
       setMessageListCollapsed(false);
+      setDesktopNotifications(false);
     }
   }, []);
   useEffect(() => {
@@ -367,7 +429,7 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
   }, []);
 
   const visibleMessages = useMemo(() => messages.filter((message) => filter === "all" || message.unread), [filter, messages]);
-  const selected = messages.find((message) => message.uid === selectedUid) ?? null;
+  const selected = messages.find((message) => message.uid === selectedUid) ?? threadMessages.find((message) => message.uid === selectedUid) ?? null;
   const currentFolder = folders.find((item) => item.path === folderPath);
   const displayedFolders = folders.length ? folders : FOLDER_PLACEHOLDERS;
   const currentKind = folderKind(currentFolder);
@@ -379,12 +441,45 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
   const selectedMessages = messages.filter((message) => selectedUids.has(message.uid));
   const visibleUids = visibleMessages.map((message) => message.uid);
   const allVisibleSelected = visibleUids.length > 0 && visibleUids.every((uid) => selectedUids.has(uid));
+  const quotaPercent = quota?.storage?.limit ? Math.min(100, Math.round((quota.storage.used / quota.storage.limit) * 100)) : null;
 
-  function flash(message: string, undo?: () => Promise<void>) {
+  const flash = useCallback((message: string, undo?: () => Promise<void>) => {
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
     setToast({ message, undo });
     toastTimer.current = window.setTimeout(() => setToast(null), undo ? 6500 : 3000);
-  }
+  }, []);
+
+  useEffect(() => {
+    if (!folderPath) return;
+    const source = new EventSource(`/api/mail/events?folder=${encodeURIComponent(folderPath)}`);
+    const onMailbox = (rawEvent: Event) => {
+      let event: { type: "exists" | "expunge" | "flags"; count?: number; previousCount?: number };
+      try {
+        event = JSON.parse((rawEvent as MessageEvent<string>).data) as typeof event;
+      } catch {
+        return;
+      }
+      const newCount = event.type === "exists" && typeof event.count === "number" && typeof event.previousCount === "number" ? event.count - event.previousCount : 0;
+      if (newCount > 0) {
+        flash(newCount === 1 ? "새 메일이 도착했습니다." : `새 메일 ${newCount}개가 도착했습니다.`);
+        if (desktopNotifications && document.visibilityState !== "visible" && "Notification" in window && Notification.permission === "granted") {
+          new Notification(brandName, { body: newCount === 1 ? "새 메일이 도착했습니다." : `새 메일 ${newCount}개가 도착했습니다.` });
+        }
+      }
+      if (eventRefreshTimer.current) window.clearTimeout(eventRefreshTimer.current);
+      eventRefreshTimer.current = window.setTimeout(() => {
+        const view = viewRef.current;
+        void loadMessages(view.folderPath, view.page, view.query, true);
+        void loadFolderStatuses();
+      }, 250);
+    };
+    source.addEventListener("mailbox", onMailbox);
+    return () => {
+      source.removeEventListener("mailbox", onMailbox);
+      source.close();
+      if (eventRefreshTimer.current) window.clearTimeout(eventRefreshTimer.current);
+    };
+  }, [brandName, desktopNotifications, flash, folderPath, loadFolderStatuses, loadMessages]);
 
   function newComposer() {
     setComposer({ id: crypto.randomUUID(), mode: "new", to: [], cc: [], bcc: [], subject: "", message: "" });
@@ -449,17 +544,26 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
       if (closed === false) return;
       setComposer(null);
     }
+    const requestId = ++readerRequest.current;
     setSelectedUid(message.uid);
     setMobileReader(true);
     setReaderLoading(true);
     setDetail(null);
+    setThreadMessages([]);
     setMessages((items) => items.map((item) => item.uid === message.uid ? { ...item, unread: false } : item));
     try {
       const response = await fetch(`/api/mail/messages/${message.uid}?folder=${encodeURIComponent(folderPath)}`, { cache: "no-store" });
       if (handleUnauthorized(response)) return;
       if (!response.ok) throw new Error("메일을 열지 못했습니다.");
       const body = await response.json() as { message: MessageDetail };
+      if (readerRequest.current !== requestId) return;
       setDetail(body.message);
+      const threadParams = new URLSearchParams({ folder: folderPath, uid: String(message.uid) });
+      void fetch(`/api/mail/threads?${threadParams}`, { cache: "no-store" }).then(async (threadResponse) => {
+        if (!threadResponse.ok || readerRequest.current !== requestId) return;
+        const threadBody = await threadResponse.json() as { messages: MessageSummary[] };
+        if (readerRequest.current === requestId) setThreadMessages(threadBody.messages);
+      }).catch(() => undefined);
       if (message.unread) {
         void requestMessageAction(folderPath, [message.uid], "read").then((result) => {
           if (result) void loadFolders();
@@ -484,9 +588,9 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
         setMobileReader(false);
       }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : "메일을 열지 못했습니다.");
+      if (readerRequest.current === requestId) setError(cause instanceof Error ? cause.message : "메일을 열지 못했습니다.");
     } finally {
-      setReaderLoading(false);
+      if (readerRequest.current === requestId) setReaderLoading(false);
     }
   }
 
@@ -633,18 +737,72 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
     void loadMessages(folderPath, page, query);
   }
 
+  async function toggleDesktopNotifications() {
+    if (!("Notification" in window)) {
+      flash("이 브라우저는 알림을 지원하지 않습니다.");
+      return;
+    }
+    if (desktopNotifications) {
+      setDesktopNotifications(false);
+      window.localStorage.setItem("webmail:desktop-notifications", "0");
+      flash("새 메일 알림을 껐습니다.");
+      return;
+    }
+    const permission = Notification.permission === "default" ? await Notification.requestPermission() : Notification.permission;
+    if (permission !== "granted") {
+      flash("브라우저 설정에서 알림 권한을 허용해주세요.");
+      return;
+    }
+    setDesktopNotifications(true);
+    window.localStorage.setItem("webmail:desktop-notifications", "1");
+    flash("새 메일 알림을 켰습니다.");
+  }
+
+  function downloadRawMessage() {
+    if (!selected) return;
+    const link = document.createElement("a");
+    link.href = `/api/mail/messages/${selected.uid}/raw?folder=${encodeURIComponent(folderPath)}`;
+    link.download = `message-${selected.uid}.eml`;
+    link.click();
+  }
+
+  useEffect(() => {
+    const onShortcut = (event: KeyboardEvent) => {
+      if (event.ctrlKey || event.metaKey || event.altKey || composer) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.matches("input, textarea, select, [contenteditable='true']")) return;
+      const key = event.key.toLowerCase();
+      if (key === "j" || key === "k") {
+        if (!visibleMessages.length) return;
+        event.preventDefault();
+        const currentIndex = visibleMessages.findIndex((message) => message.uid === selectedUid);
+        const nextIndex = key === "j" ? Math.min(visibleMessages.length - 1, currentIndex < 0 ? 0 : currentIndex + 1) : Math.max(0, currentIndex < 0 ? visibleMessages.length - 1 : currentIndex - 1);
+        void chooseMessage(visibleMessages[nextIndex]);
+      } else if (key === "r" && detail) {
+        event.preventDefault();
+        openReply("reply");
+      } else if (key === "e" && selected && archivePath && currentKind !== "archive" && currentKind !== "trash" && currentKind !== "drafts") {
+        event.preventDefault();
+        void performMailboxAction([selected.uid], "archive", "보관했습니다.");
+      }
+    };
+    window.addEventListener("keydown", onShortcut);
+    return () => window.removeEventListener("keydown", onShortcut);
+  });
+
   return <main className={`workspace-shell ${mobileReader || composer ? "mobile-reader-open" : ""} ${messageListCollapsed ? "message-list-collapsed" : ""}`}>
     <header className="topbar">
       <div className="brand-lockup"><span className="brand-mark"><Mail size={18} /></span><span>{brandName}</span></div>
       <IconButton className="mobile-menu" label={mobileMenu ? "메뉴 닫기" : "메뉴 열기"} onClick={() => setMobileMenu((value) => !value)}><Menu size={20} /></IconButton>
       <label className={`searchbox ${mobileSearch ? "mobile-expanded" : ""}`} onClick={openMobileSearch}><Search size={18} /><input ref={searchInput} aria-label="메일 검색" placeholder="현재 메일함 전체 검색" value={query} onChange={(event) => setQuery(event.target.value)} />{query || mobileSearch ? <IconButton label={mobileSearch ? "검색 닫기" : "검색어 지우기"} onClick={(event) => { event.preventDefault(); event.stopPropagation(); setQuery(""); setMobileSearch(false); }}><X size={14} /></IconButton> : <kbd>/</kbd>}</label>
-      <div className="topbar-actions"><IconButton className="icon-button" label="새로고침" onClick={refreshCurrent}><RefreshCw size={18} /></IconButton><IconButton className="icon-button" label="로그아웃" onClick={() => void logout()}><LogOut size={18} /></IconButton><div className="profile-block"><div><strong>{accountEmail.split("@")[0]}</strong><small>{accountEmail}</small></div><span className="avatar">{initials(accountEmail)}</span></div></div>
+      <div className="topbar-actions"><IconButton className="icon-button" label={desktopNotifications ? "새 메일 알림 끄기" : "새 메일 알림 켜기"} onClick={() => void toggleDesktopNotifications()}>{desktopNotifications ? <Bell size={18} /> : <BellOff size={18} />}</IconButton><IconButton className="icon-button" label="새로고침" onClick={refreshCurrent}><RefreshCw size={18} /></IconButton><IconButton className="icon-button" label="로그아웃" onClick={() => void logout()}><LogOut size={18} /></IconButton><div className="profile-block"><div><strong>{accountEmail.split("@")[0]}</strong><small>{accountEmail}</small></div><span className="avatar">{initials(accountEmail)}</span></div></div>
     </header>
 
     {mobileMenu ? <button className="mobile-menu-backdrop" aria-label="메뉴 닫기" onClick={() => setMobileMenu(false)} /> : null}
     <aside className={`sidebar ${mobileMenu ? "mobile-open" : ""}`}>
       <button className="compose-button" onClick={() => { newComposer(); setMobileMenu(false); }}><PenLine size={18} /> 새 메일</button>
       <nav aria-label="메일함" aria-busy={!folders.length}><p className="nav-label">메일함</p>{displayedFolders.map((item) => { const Icon = folderIcon(item); const placeholder = !folders.length; const active = folderPath === item.path || (placeholder && folderKind(item) === "inbox"); return <button key={item.path} disabled={placeholder} className={`nav-item${active ? " active" : ""}${placeholder ? " placeholder" : ""}`} onClick={() => { setFolderPath(item.path); setMobileReader(false); setMobileMenu(false); }}><Icon size={17} /><span>{folderLabel(item)}</span>{item.unread ? <b>{item.unread}</b> : null}</button>; })}</nav>
+      {quota?.storage && quotaPercent !== null ? <div className="quota-block" title={`${sizeText(quota.storage.used)} / ${sizeText(quota.storage.limit)}`}><div><span><HardDrive size={13} />저장 공간</span><strong>{quotaPercent}%</strong></div><progress max={100} value={quotaPercent} aria-label={`메일함 저장 공간 ${quotaPercent}% 사용`} /><small>{sizeText(quota.storage.used)} / {sizeText(quota.storage.limit)}</small></div> : null}
     </aside>
 
     <section id="message-list" className="message-list" aria-label="메일 목록">
@@ -666,20 +824,24 @@ export function ImapMailWorkspace({ accountEmail, brandName }: { accountEmail: s
       <div className="list-pagination"><IconButton label="이전 페이지" tooltipSide="top" disabled={page <= 1 || loading} onClick={() => void loadMessages(folderPath, page - 1, query)}><ChevronLeft size={16} /></IconButton><span>{page} / {maxPage}</span><IconButton label="다음 페이지" tooltipSide="top" disabled={page >= maxPage || loading} onClick={() => void loadMessages(folderPath, page + 1, query)}><ChevronRight size={16} /></IconButton></div>
     </section>
 
-    <article className="reader">{messageListCollapsed ? <IconButton className="reader-list-toggle" label="메일 목록 펼치기" aria-controls="message-list" aria-expanded={false} onClick={toggleMessageList}><PanelLeftOpen size={18} /></IconButton> : null}{composer ? <RealComposer ref={composerRef} key={composer.id} seed={composer} onClose={() => setComposer(null)} onSent={(sentSaved) => { setComposer(null); refreshCurrent(); flash(sentSaved ? "메일을 보내고 보낸편지함에 저장했습니다." : "메일은 보냈지만 보낸편지함에 저장하지 못했습니다."); }} onDraftSaved={() => { void loadFolders(); if (folderKind(currentFolder) === "drafts") void loadMessages(folderPath, page, query); }} /> : readerLoading ? <div className="empty-reader"><LoaderCircle className="spin" size={28} /><p>메일을 여는 중입니다.</p></div> : selected && detail ? <><div className="reader-toolbar"><div>
+    <article className="reader">{messageListCollapsed ? <IconButton className="reader-list-toggle" label="메일 목록 펼치기" aria-controls="message-list" aria-expanded={false} onClick={toggleMessageList}><PanelLeftOpen size={18} /></IconButton> : null}{composer ? <RealComposer ref={composerRef} key={composer.id} seed={composer} contacts={contacts} onClose={() => setComposer(null)} onSent={(sentSaved) => { setComposer(null); refreshCurrent(); flash(sentSaved ? "메일을 보내고 보낸편지함에 저장했습니다." : "메일은 보냈지만 보낸편지함에 저장하지 못했습니다."); }} onDraftSaved={() => { void loadFolders(); if (folderKind(currentFolder) === "drafts") void loadMessages(folderPath, page, query); }} /> : readerLoading ? <div className="empty-reader"><LoaderCircle className="spin" size={28} /><p>메일을 여는 중입니다.</p></div> : selected && detail ? <><div className="reader-toolbar"><div>
       <IconButton className="back-button" label="목록으로" onClick={() => setMobileReader(false)}><ArrowLeft size={18} /></IconButton>
       <IconButton label="답장" onClick={() => openReply("reply")}><Reply size={18} /></IconButton><IconButton label="전체 답장" onClick={() => openReply("replyAll")}><ReplyAll size={18} /></IconButton><IconButton label="전달" onClick={() => openReply("forward")}><Forward size={18} /></IconButton>
       {(currentKind === "archive" || currentKind === "trash" || currentKind === "junk") && inboxPath ? <IconButton label={currentKind === "junk" ? "스팸 아님 · 받은편지함으로 이동" : "받은편지함으로 복원"} onClick={() => void performMailboxAction([selected.uid], "restore", "받은편지함으로 옮겼습니다.")}><RotateCcw size={18} /></IconButton> : null}
       {currentKind !== "archive" && currentKind !== "trash" && currentKind !== "drafts" && archivePath ? <IconButton label="보관" onClick={() => void performMailboxAction([selected.uid], "archive", "보관했습니다.")}><Archive size={18} /></IconButton> : null}
       {currentKind !== "junk" && currentKind !== "trash" && currentKind !== "drafts" && currentKind !== "sent" && junkPath ? <IconButton label="스팸으로 이동" onClick={() => void performMailboxAction([selected.uid], "spam", "스팸함으로 옮겼습니다.")}><ShieldAlert size={18} /></IconButton> : null}
       {currentKind === "trash" ? <IconButton label="영구삭제" onClick={() => void permanentlyDelete([selected.uid])}><Trash2 size={18} /></IconButton> : trashPath ? <IconButton label="휴지통으로 이동" onClick={() => void performMailboxAction([selected.uid], "delete", "휴지통으로 옮겼습니다.")}><Trash2 size={18} /></IconButton> : null}
-    </div><div><IconButton label="읽지 않음으로 표시" onClick={() => void updateSelected("unread")}><Mail size={18} /></IconButton><IconButton label={selected.starred ? "중요 표시 해제" : "중요 표시"} onClick={() => void updateSelected(selected.starred ? "unstar" : "star")}><Star size={18} fill={selected.starred ? "currentColor" : "none"} /></IconButton></div></div><div className="reader-content"><span className="eyebrow">{currentFolder ? folderLabel(currentFolder) : "메일"}</span><h2>{detail.subject}</h2><div className="sender-line"><span className="sender-avatar sky">{initials(selected.sender)}</span><div><div className="sender-name-row"><strong>{selected.sender}</strong><MailAuthenticationBadges authentication={detail.authentication} /></div><p>{detail.from} · {detail.to || "나에게"}</p></div><time>{formatDate(detail.date, true)}</time></div>{detail.html ? <div className="mail-body rich-mail-body" dangerouslySetInnerHTML={{ __html: detail.html }} /> : <div className="mail-body">{detail.text.split(/\n{2,}/).map((paragraph, index) => <p key={index}>{paragraph}</p>)}</div>}{detail.attachments.map((attachment) => attachment.part ? <a className="attachment-card" key={attachment.index} href={`/api/mail/messages/${selected.uid}/attachments/${encodeURIComponent(attachment.part)}?folder=${encodeURIComponent(folderPath)}`} download={attachment.filename}><span><Paperclip size={18} /></span><span><strong>{attachment.filename}</strong><small>{sizeText(attachment.size)} · {attachment.contentType}</small></span><Download size={16} /></a> : <div className="attachment-card" key={attachment.index}><span><Paperclip size={18} /></span><span><strong>{attachment.filename}</strong><small>{sizeText(attachment.size)} · 다운로드 정보 없음</small></span></div>)}<div className="reader-actions"><button onClick={() => openReply("reply")}><Reply size={15} />답장</button><button onClick={() => openReply("replyAll")}><ReplyAll size={15} />전체답장</button><button onClick={() => openReply("forward")}><Forward size={15} />전달</button></div></div></> : <div className="empty-reader"><Mail size={28} /><p>읽을 메일을 선택하세요.</p></div>}</article>
+    </div><div><IconButton label="인쇄" onClick={() => window.print()}><Printer size={18} /></IconButton><IconButton label="원본 EML 다운로드" onClick={downloadRawMessage}><FileDown size={18} /></IconButton><IconButton label="읽지 않음으로 표시" onClick={() => void updateSelected("unread")}><Mail size={18} /></IconButton><IconButton label={selected.starred ? "중요 표시 해제" : "중요 표시"} onClick={() => void updateSelected(selected.starred ? "unstar" : "star")}><Star size={18} fill={selected.starred ? "currentColor" : "none"} /></IconButton></div></div><div className="reader-content"><span className="eyebrow">{currentFolder ? folderLabel(currentFolder) : "메일"}</span><h2>{detail.subject}</h2><div className="sender-line"><span className="sender-avatar sky">{initials(selected.sender)}</span><div><div className="sender-name-row"><strong>{selected.sender}</strong><MailAuthenticationBadges authentication={detail.authentication} /></div><p>{detail.from} · {detail.to || "나에게"}</p></div><time>{formatDate(detail.date, true)}</time></div>{hasAuthenticationRisk(detail.authentication) ? <div className="mail-warning danger"><TriangleAlert size={16} /><span><strong>발신자 인증을 통과하지 못한 항목이 있습니다.</strong>링크나 첨부파일을 열기 전에 보낸 사람을 확인하세요.</span></div> : null}{replyAddressDiffers(detail) ? <div className="mail-warning"><TriangleAlert size={16} /><span><strong>보낸 사람과 답장 주소가 다릅니다.</strong>답장 전 실제 수신 주소를 확인하세요.</span></div> : null}{threadMessages.length > 1 ? <section className="thread-strip" aria-label="같은 대화의 메일"><strong>대화 {threadMessages.length}개</strong><div>{threadMessages.map((message) => <button key={message.uid} className={message.uid === selected.uid ? "active" : ""} onClick={() => void chooseMessage(message)}><span>{message.sender}</span><time>{formatDate(message.receivedAt, true)}</time></button>)}</div></section> : null}{detail.html ? <div className="mail-body rich-mail-body" dangerouslySetInnerHTML={{ __html: detail.html }} /> : <div className="mail-body">{detail.text.split(/\n{2,}/).map((paragraph, index) => <p key={index}>{paragraph}</p>)}</div>}{detail.attachments.map((attachment) => {
+      if (!attachment.part) return <div className="attachment-card" key={attachment.index}><span><Paperclip size={18} /></span><span><strong>{attachment.filename}</strong><small>{sizeText(attachment.size)} · 다운로드 정보 없음</small></span></div>;
+      const attachmentUrl = `/api/mail/messages/${selected.uid}/attachments/${encodeURIComponent(attachment.part)}?folder=${encodeURIComponent(folderPath)}`;
+      return <div className="attachment-card" key={attachment.index}><span><Paperclip size={18} /></span><span><strong>{attachment.filename}</strong><small>{sizeText(attachment.size)} · {attachment.contentType}</small></span><span className="attachment-actions">{previewableAttachment(attachment.contentType) ? <a href={`${attachmentUrl}&preview=1`} target="_blank" rel="noopener noreferrer" aria-label={`${attachment.filename} 미리보기`} title="미리보기"><Eye size={16} /></a> : null}<a href={attachmentUrl} download={attachment.filename} aria-label={`${attachment.filename} 다운로드`} title="다운로드"><Download size={16} /></a></span></div>;
+    })}<div className="reader-actions"><button onClick={() => openReply("reply")}><Reply size={15} />답장</button><button onClick={() => openReply("replyAll")}><ReplyAll size={15} />전체답장</button><button onClick={() => openReply("forward")}><Forward size={15} />전달</button></div></div></> : <div className="empty-reader"><Mail size={28} /><p>읽을 메일을 선택하세요.</p></div>}</article>
 
     {toast ? <div className="toast" role="status"><Check size={16} /><span>{toast.message}</span>{toast.undo ? <button onClick={() => { const action = toast.undo; setToast(null); void action?.(); }}><RotateCcw size={14} />실행 취소</button> : null}</div> : null}
   </main>;
 }
 
-const RealComposer = forwardRef<ComposerHandle, { seed: ComposerSeed; onClose: () => void; onSent: (sentSaved: boolean) => void; onDraftSaved: () => void }>(function RealComposer({ seed, onClose, onSent, onDraftSaved }, ref) {
+const RealComposer = forwardRef<ComposerHandle, { seed: ComposerSeed; contacts: Contact[]; onClose: () => void; onSent: (sentSaved: boolean) => void; onDraftSaved: () => void }>(function RealComposer({ seed, contacts, onClose, onSent, onDraftSaved }, ref) {
   const [to, setTo] = useState(seed.to.join(", "));
   const [cc, setCc] = useState(seed.cc.join(", "));
   const [bcc, setBcc] = useState(seed.bcc.join(", "));
@@ -696,6 +858,7 @@ const RealComposer = forwardRef<ComposerHandle, { seed: ComposerSeed; onClose: (
   const [dragging, setDragging] = useState(false);
   const [status, setStatus] = useState(seed.mode === "draft" ? "임시보관됨" : "");
   const [error, setError] = useState("");
+  const [activeRecipient, setActiveRecipient] = useState<"to" | "cc" | "bcc" | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
   const editor = useRef<HTMLDivElement>(null);
   const messageHtml = useRef(seed.messageHtml ?? (seed.message ? plainTextHtml(seed.message) : ""));
@@ -704,6 +867,21 @@ const RealComposer = forwardRef<ComposerHandle, { seed: ComposerSeed; onClose: (
   const fieldId = useId();
 
   const splitAddresses = useCallback((value: string) => value.split(/[;,]/).map((item) => item.trim()).filter(Boolean), []);
+  function recipientSuggestions(value: string) {
+    const query = value.split(/[;,]/).at(-1)?.trim().toLowerCase() ?? "";
+    if (!query) return [];
+    return contacts.filter((contact) => contact.email.toLowerCase().includes(query) || contact.name.toLowerCase().includes(query)).slice(0, 6);
+  }
+  function selectContact(field: "to" | "cc" | "bcc", value: string, contact: Contact) {
+    const separator = Math.max(value.lastIndexOf(","), value.lastIndexOf(";"));
+    const prefix = separator >= 0 ? `${value.slice(0, separator + 1)} ` : "";
+    const next = `${prefix}${contact.email}, `;
+    if (field === "to") setTo(next);
+    if (field === "cc") setCc(next);
+    if (field === "bcc") setBcc(next);
+    setActiveRecipient(null);
+    markDirty();
+  }
   const markDirty = useCallback(() => {
     revision.current += 1;
     setDirty(true);
@@ -894,11 +1072,12 @@ const RealComposer = forwardRef<ComposerHandle, { seed: ComposerSeed; onClose: (
       <div className="compose-fields">
         <div className="compose-field">
           <label htmlFor={`${fieldId}-to`}>받는 사람</label>
-          <input id={`${fieldId}-to`} autoFocus value={to} onChange={(event) => { setTo(event.target.value); markDirty(); }} placeholder="이메일 주소 입력" required />
+          <input id={`${fieldId}-to`} autoFocus value={to} onFocus={() => setActiveRecipient("to")} onBlur={() => window.setTimeout(() => setActiveRecipient(null), 120)} onChange={(event) => { setTo(event.target.value); setActiveRecipient("to"); markDirty(); }} placeholder="이메일 주소 입력" required />
+          {activeRecipient === "to" && recipientSuggestions(to).length ? <div className="recipient-suggestions">{recipientSuggestions(to).map((contact) => <button key={contact.email} type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => selectContact("to", to, contact)}><strong>{contact.name || contact.email}</strong>{contact.name ? <span>{contact.email}</span> : null}</button>)}</div> : null}
           <div className="recipient-toggles">{!showCc ? <button type="button" onClick={() => setShowCc(true)}>참조</button> : null}{!showBcc ? <button type="button" onClick={() => setShowBcc(true)}>숨은참조</button> : null}</div>
         </div>
-        {showCc ? <div className="compose-field"><label htmlFor={`${fieldId}-cc`}>참조</label><input id={`${fieldId}-cc`} value={cc} onChange={(event) => { setCc(event.target.value); markDirty(); }} placeholder="참조할 이메일 주소" /><button className="remove-recipient-field" type="button" aria-label="참조 닫기" onClick={() => { setShowCc(false); setCc(""); markDirty(); }}><X size={14} /></button></div> : null}
-        {showBcc ? <div className="compose-field"><label htmlFor={`${fieldId}-bcc`}>숨은참조</label><input id={`${fieldId}-bcc`} value={bcc} onChange={(event) => { setBcc(event.target.value); markDirty(); }} placeholder="숨은참조할 이메일 주소" /><button className="remove-recipient-field" type="button" aria-label="숨은참조 닫기" onClick={() => { setShowBcc(false); setBcc(""); markDirty(); }}><X size={14} /></button></div> : null}
+        {showCc ? <div className="compose-field"><label htmlFor={`${fieldId}-cc`}>참조</label><input id={`${fieldId}-cc`} value={cc} onFocus={() => setActiveRecipient("cc")} onBlur={() => window.setTimeout(() => setActiveRecipient(null), 120)} onChange={(event) => { setCc(event.target.value); setActiveRecipient("cc"); markDirty(); }} placeholder="참조할 이메일 주소" />{activeRecipient === "cc" && recipientSuggestions(cc).length ? <div className="recipient-suggestions">{recipientSuggestions(cc).map((contact) => <button key={contact.email} type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => selectContact("cc", cc, contact)}><strong>{contact.name || contact.email}</strong>{contact.name ? <span>{contact.email}</span> : null}</button>)}</div> : null}<button className="remove-recipient-field" type="button" aria-label="참조 닫기" onClick={() => { setShowCc(false); setCc(""); markDirty(); }}><X size={14} /></button></div> : null}
+        {showBcc ? <div className="compose-field"><label htmlFor={`${fieldId}-bcc`}>숨은참조</label><input id={`${fieldId}-bcc`} value={bcc} onFocus={() => setActiveRecipient("bcc")} onBlur={() => window.setTimeout(() => setActiveRecipient(null), 120)} onChange={(event) => { setBcc(event.target.value); setActiveRecipient("bcc"); markDirty(); }} placeholder="숨은참조할 이메일 주소" />{activeRecipient === "bcc" && recipientSuggestions(bcc).length ? <div className="recipient-suggestions">{recipientSuggestions(bcc).map((contact) => <button key={contact.email} type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => selectContact("bcc", bcc, contact)}><strong>{contact.name || contact.email}</strong>{contact.name ? <span>{contact.email}</span> : null}</button>)}</div> : null}<button className="remove-recipient-field" type="button" aria-label="숨은참조 닫기" onClick={() => { setShowBcc(false); setBcc(""); markDirty(); }}><X size={14} /></button></div> : null}
         <div className="compose-field subject-field"><label htmlFor={`${fieldId}-subject`}>제목</label><input id={`${fieldId}-subject`} value={subject} onChange={(event) => { setSubject(event.target.value); markDirty(); }} placeholder="제목을 입력하세요" /></div>
       </div>
       <div className={`compose-editor ${dragging ? "is-dragging" : ""}`} onDragEnter={() => setDragging(true)} onDragOver={(event) => event.preventDefault()} onDragLeave={() => setDragging(false)} onDrop={dropFiles}>

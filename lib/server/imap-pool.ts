@@ -9,8 +9,18 @@ type PoolEntry = {
   client: ImapFlow | null;
   tail: Promise<void>;
   pending: number;
+  listeners: Set<(event: ImapMailboxEvent) => void>;
+  eventFolder?: string;
   idleTimer?: NodeJS.Timeout;
   account: string;
+};
+
+export type ImapMailboxEvent = {
+  type: "exists" | "expunge" | "flags";
+  folder: string;
+  count?: number;
+  previousCount?: number;
+  uid?: number;
 };
 
 declare global {
@@ -60,9 +70,9 @@ function clearIdleTimer(entry: PoolEntry) {
 
 function scheduleIdleClose(sessionId: string, entry: PoolEntry) {
   clearIdleTimer(entry);
-  if (entry.pending > 0 || pool.get(sessionId) !== entry) return;
+  if (entry.pending > 0 || entry.listeners.size > 0 || pool.get(sessionId) !== entry) return;
   entry.idleTimer = setTimeout(() => {
-    if (entry.pending > 0 || pool.get(sessionId) !== entry) return;
+    if (entry.pending > 0 || entry.listeners.size > 0 || pool.get(sessionId) !== entry) return;
     pool.delete(sessionId);
     entry.idleTimer = undefined;
     void entry.tail.then(async () => {
@@ -75,7 +85,25 @@ function scheduleIdleClose(sessionId: string, entry: PoolEntry) {
 }
 
 function newEntry(account: string, client: ImapFlow | null = null): PoolEntry {
-  return { account, client, tail: Promise.resolve(), pending: 0 };
+  const entry: PoolEntry = { account, client, tail: Promise.resolve(), pending: 0, listeners: new Set() };
+  if (client) wireClient(entry, client);
+  return entry;
+}
+
+function publish(entry: PoolEntry, event: ImapMailboxEvent) {
+  for (const listener of entry.listeners) {
+    try {
+      listener(event);
+    } catch (error) {
+      logger.warn({ error, event: "imap_event_listener_failed", account: entry.account }, "IMAP event listener failed");
+    }
+  }
+}
+
+function wireClient(entry: PoolEntry, client: ImapFlow) {
+  client.on("exists", (event) => publish(entry, { type: "exists", folder: event.path, count: event.count, previousCount: event.prevCount }));
+  client.on("expunge", (event) => publish(entry, { type: "expunge", folder: event.path, uid: event.uid }));
+  client.on("flags", (event) => publish(entry, { type: "flags", folder: event.path, uid: event.uid }));
 }
 
 async function ensureConnected(entry: PoolEntry, session: MailSession) {
@@ -83,6 +111,7 @@ async function ensureConnected(entry: PoolEntry, session: MailSession) {
   await disconnect(entry.client);
   const client = await openClient(session);
   entry.client = client;
+  wireClient(entry, client);
   logger.debug({ event: "imap_pool_connect", account: session.email }, "Opened pooled IMAP connection");
   return client;
 }
@@ -107,7 +136,7 @@ export function retainImapConnection(session: MailSession, client: ImapFlow) {
   logger.debug({ event: "imap_pool_retain", account: session.email }, "Retained authenticated IMAP connection");
 }
 
-export async function withImap<T>(session: MailSession, operation: (client: ImapFlow) => Promise<T>) {
+export async function withImap<T>(session: MailSession, operation: (client: ImapFlow) => Promise<T>, operationName = "operation") {
   let entry = pool.get(session.id);
   if (!entry) {
     entry = newEntry(session.email);
@@ -116,7 +145,29 @@ export async function withImap<T>(session: MailSession, operation: (client: Imap
 
   clearIdleTimer(entry);
   entry.pending += 1;
-  const result = entry.tail.then(async () => operation(await ensureConnected(entry, session)));
+  const queuedAt = Date.now();
+  const result = entry.tail.then(async () => {
+    const startedAt = Date.now();
+    try {
+      return await operation(await ensureConnected(entry, session));
+    } finally {
+      const eventClient = entry.client;
+      if (entry.listeners.size > 0 && entry.eventFolder && eventClient?.usable && (!eventClient.mailbox || eventClient.mailbox.path !== entry.eventFolder)) {
+        try {
+          await eventClient.mailboxOpen(entry.eventFolder, { readOnly: true });
+        } catch (error) {
+          logger.warn({ error, event: "imap_event_folder_restore_failed", account: session.email, folder: entry.eventFolder }, "Could not restore the IMAP event mailbox");
+        }
+      }
+      logger.debug({
+        event: "imap_operation_timing",
+        account: session.email,
+        operation: operationName,
+        queueMs: startedAt - queuedAt,
+        durationMs: Date.now() - startedAt,
+      }, "IMAP operation completed");
+    }
+  });
   entry.tail = result.then(() => undefined, () => undefined);
 
   try {
@@ -125,6 +176,36 @@ export async function withImap<T>(session: MailSession, operation: (client: Imap
     entry.pending -= 1;
     scheduleIdleClose(session.id, entry);
   }
+}
+
+export async function subscribeImapEvents(session: MailSession, folder: string, listener: (event: ImapMailboxEvent) => void) {
+  let entry = pool.get(session.id);
+  if (!entry) {
+    entry = newEntry(session.email);
+    pool.set(session.id, entry);
+  }
+  clearIdleTimer(entry);
+  entry.eventFolder = folder;
+  entry.listeners.add(listener);
+
+  try {
+    await withImap(session, async (client) => {
+      if (!client.mailbox || client.mailbox.path !== folder) await client.mailboxOpen(folder, { readOnly: true });
+    }, "event_subscribe");
+  } catch (error) {
+    entry.listeners.delete(listener);
+    scheduleIdleClose(session.id, entry);
+    throw error;
+  }
+
+  let closed = false;
+  return () => {
+    if (closed) return;
+    closed = true;
+    entry.listeners.delete(listener);
+    if (entry.listeners.size === 0) entry.eventFolder = undefined;
+    scheduleIdleClose(session.id, entry);
+  };
 }
 
 export async function closeImapConnection(sessionId: string) {

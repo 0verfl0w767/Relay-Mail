@@ -19,12 +19,16 @@ Relay는 기존 Roundcube Webmail을 대체하기 위한 Next.js 기반 Webmail 
 - 이동 작업 실행 취소, 폴더별 상황에 맞는 작업 버튼과 아이콘 툴팁
 - 모바일 폴더 메뉴와 `/` 검색 단축키
 - IMAP 계정 인증과 실제 폴더/메일 목록 조회 API
-- 세션별 IMAP 연결 재사용과 유휴 연결 자동 종료
+- 세션별 IMAP 연결 재사용, IMAP IDLE 실시간 갱신과 브라우저 새 메일 알림
+- 같은 제목의 관련 메일 모아보기, 최근 수신자 자동완성과 서버 메일함 용량 표시
 - 메일 본문 MIME 파싱과 정화된 HTML·인라인 이미지·HTTPS 외부 이미지 표시
 - 신뢰한 메일 서버의 SPF·DKIM·DMARC 인증 결과 표시
-- SMTP 메일 발송 후 IMAP 보낸편지함 저장
+- 인증 실패와 From/Reply-To 불일치 경고
+- 안전한 이미지·PDF·텍스트 첨부 미리보기, EML 원본 다운로드와 인쇄 화면
+- `J`/`K` 이동, `R` 답장, `E` 보관과 `/` 검색 단축키
+- 세션별 SMTP 연결 재사용, 메일 발송 후 IMAP 보낸편지함 저장
 - Redis 기반 로그인 세션과 AES-256-GCM 자격증명 암호화
-- Docker Compose와 Nginx 운영 설정 예제
+- 애플리케이션·IMAP·SMTP 상태 확인 API와 Docker Compose healthcheck
 
 `/`는 로그인 세션이 없으면 `/login`으로 이동합니다. 로그인 후에는 실제 IMAP 폴더, 메일 목록과 본문을 불러옵니다.
 
@@ -76,6 +80,7 @@ IMAP_POOL_IDLE_SECONDS=120
 SMTP_HOST=mail.example.com
 SMTP_PORT=587
 SMTP_SECURE=false
+SMTP_POOL_IDLE_SECONDS=120
 
 # 아이디만 입력했을 때 자동으로 붙일 도메인
 MAIL_DOMAIN=example.com
@@ -86,6 +91,7 @@ MAIL_AUTH_AUTHSERV_ID=mail.example.com
 - `IMAP_POOL_IDLE_SECONDS` 동안 사용하지 않은 IMAP 연결은 자동으로 종료되며 다음 요청에서 다시 연결합니다.
 - SMTP 587 포트는 일반적으로 STARTTLS를 사용하므로 `SMTP_SECURE=false`입니다.
 - SMTP 465 포트를 사용한다면 일반적으로 `SMTP_SECURE=true`입니다.
+- `SMTP_POOL_IDLE_SECONDS` 동안 발송이 없으면 세션별 SMTP 연결을 자동으로 종료합니다.
 - 로그인 화면은 아이디와 전체 이메일 주소를 모두 허용합니다. `MAIL_DOMAIN=example.com`이면 `gildong`과 `gildong@example.com` 모두 Dovecot에는 `gildong`으로 인증하고, 화면 표시와 발신 주소에는 `gildong@example.com`을 사용합니다.
 - `MAIL_AUTH_AUTHSERV_ID`는 Postfix/Rspamd가 `Authentication-Results`에 기록하는 수신 서버 식별자입니다. 발신자 허용 목록이 아니며, 비워두면 `IMAP_HOST`를 사용합니다. 신뢰 ID가 같은 헤더가 여러 개면 SPF·DKIM·DMARC 결과가 가장 완전한 헤더를 화면 판정에 사용합니다.
 - 사설 인증서를 사용 중이라도 운영 환경에서 `IMAP_TLS_REJECT_UNAUTHORIZED=false`로 두는 것은 권장하지 않습니다. 신뢰할 수 있는 CA 인증서를 먼저 구성하세요.
@@ -153,9 +159,23 @@ docker compose ps
 docker compose logs -f webmail
 ```
 
-Docker 환경에서는 보안을 위해 Webmail 포트가 `127.0.0.1:3001`에만 열립니다. 외부 서비스는 Nginx를 통해 HTTPS로 연결하는 구성을 권장합니다.
+Docker 환경에서는 보안을 위해 Webmail 포트가 `127.0.0.1:3001`에만 열립니다. 외부 서비스는 Nginx를 통해 HTTPS로 연결하는 구성을 권장합니다. 실제 도메인·인증서·다른 서비스 경로가 포함된 `nginx/`는 서버 전용 설정이므로 Git에서 제외됩니다.
 
-[`nginx/webmail.conf`](nginx/webmail.conf)는 Webmail만 노출하는 일반 예시입니다. 적용하기 전에 `mail.example.com`과 Let's Encrypt 인증서 경로를 실제 도메인으로 바꾸고 `nginx -t`로 설정을 검사하세요. 관리 페이지나 다른 서비스가 필요하다면 Webmail 설정에 그대로 합치기보다 별도 호스트와 접근 정책을 두는 것을 권장합니다.
+실시간 알림 SSE 경로에는 프록시 버퍼링과 압축을 끄고 충분한 읽기 제한 시간을 설정해야 합니다. 일반 요청보다 이 location을 먼저 선언하고, 적용 전 `sudo nginx -t`로 검사하세요.
+
+```nginx
+location = /api/mail/events {
+    proxy_pass http://127.0.0.1:3001;
+    proxy_http_version 1.1;
+    proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+    proxy_buffering off;
+    proxy_cache off;
+    gzip off;
+    proxy_read_timeout 1h;
+}
+```
 
 ## 5. 실제 메일 연결 확인 순서
 
@@ -169,6 +189,15 @@ Docker 환경에서는 보안을 위해 Webmail 포트가 `127.0.0.1:3001`에만
 8. 작성 중 2초 뒤 Drafts 폴더에 자동 저장되고 다시 열어 편집되는지 확인합니다.
 9. 50개가 넘는 폴더에서 다음 페이지와 서버 검색 결과를 확인합니다.
 10. 외부 계정 발송, 한글 제목과 첨부파일은 별도로 검증합니다.
+
+## 상태 확인과 운영 백업
+
+- `GET /api/health`: 로그인 없이 애플리케이션과 세션 저장소 준비 상태만 확인합니다.
+- `GET /api/mail/health`: 로그인 세션으로 IMAP NOOP와 SMTP 연결 검증을 실행하고 각각의 지연 시간을 반환합니다.
+- Docker Compose는 `/api/health`를 30초마다 확인합니다.
+- 운영 로그의 `imap_operation_timing`, `smtp_send_timing`, `smtp_send_failed` 이벤트로 작업별 대기·처리 시간을 확인할 수 있습니다.
+
+메일 원본 백업은 이 애플리케이션이 아니라 Dovecot 저장소를 기준으로 구성해야 합니다. Maildir 또는 실제 `mail_location`, `/etc/dovecot`, `/etc/postfix`, `/etc/rspamd`, DKIM 개인 키를 권한과 함께 백업하고 별도 환경에서 정기적으로 복원 시험을 하세요. Redis에는 로그인 세션만 있으므로 Redis 백업만으로 메일은 복구되지 않습니다.
 
 ## 자주 발생하는 문제
 
@@ -194,11 +223,12 @@ Docker 환경에서는 보안을 위해 Webmail 포트가 `127.0.0.1:3001`에만
 
 ## 운영 전 필수 확인
 
-다음 작업은 아직 운영 환경 확인이 필요합니다.
+다음 항목은 서버 환경마다 달라 자동 적용하지 않으며 운영 환경에서 확인해야 합니다.
 
 - 실제 Roundcube 버전과 DB 스키마 확인
 - 실제 IMAP special-use 폴더 매핑
 - 주소록·identity·사용자 설정 마이그레이션
 - 25MB보다 큰 첨부파일을 위한 완전한 스트리밍 업로드 전환
-- IMAP IDLE 실시간 알림 worker 연결
+- 다중 Webmail 인스턴스 운영 시 IMAP IDLE 전용 worker와 Redis 이벤트 팬아웃
+- Dovecot/Postfix/Rspamd 설정 및 Maildir 백업·복원 시험
 - MIME fixture, IMAP/SMTP 통합, E2E, 보안 테스트 확대

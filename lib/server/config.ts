@@ -14,6 +14,7 @@ const envSchema = z.object({
   SMTP_HOST: z.string().min(1),
   SMTP_PORT: z.coerce.number().int().positive().default(587),
   SMTP_SECURE: booleanValue.default(false),
+  SMTP_POOL_IDLE_SECONDS: z.coerce.number().int().min(30).max(1800).default(120),
   SESSION_SECRET: z.string().min(32),
   SESSION_TTL_SECONDS: z.coerce.number().int().min(300).max(86_400).default(3600),
   REDIS_URL: z.string().url().optional(),

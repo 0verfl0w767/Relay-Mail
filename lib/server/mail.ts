@@ -1,7 +1,7 @@
 import "server-only";
 
 import { createHmac, timingSafeEqual } from "node:crypto";
-import { ImapFlow, type ListResponse, type MessageStructureObject } from "imapflow";
+import { ImapFlow, type FetchMessageObject, type ListResponse, type MessageAddressObject, type MessageStructureObject } from "imapflow";
 import { simpleParser } from "mailparser";
 import nodemailer from "nodemailer";
 import sanitizeHtml from "sanitize-html";
@@ -10,6 +10,7 @@ import { closeStandaloneImap, connectImap, withImap } from "./imap-pool";
 import { logger } from "./logger";
 import { parseMailAuthentication } from "./mail-auth";
 import type { MailSession } from "./session";
+import { sendWithSmtp } from "./smtp-pool";
 
 const ARCHIVE_NAMES = ["Archive", "Archives", "INBOX.Archive", "INBOX/Archive", "보관함"];
 const DRAFT_NAMES = ["Drafts", "Draft", "INBOX.Drafts", "INBOX/Drafts", "임시보관함"];
@@ -180,6 +181,31 @@ function findSpecialMailbox(
   return named?.path;
 }
 
+function normalizeThreadSubject(value: string) {
+  return value.replace(/^\s*(?:(?:re|fw|fwd|답장|전달)\s*:\s*)+/i, "").trim().toLowerCase();
+}
+
+function messageSummary(message: FetchMessageObject) {
+  const from = message.envelope?.from?.[0];
+  const subject = message.envelope?.subject ?? "(No subject)";
+  return {
+    uid: message.uid,
+    sender: from?.name ?? from?.address ?? "Unknown sender",
+    email: from?.address ?? "",
+    subject,
+    receivedAt: message.internalDate ?? message.envelope?.date ?? null,
+    unread: !message.flags?.has("\\Seen"),
+    starred: message.flags?.has("\\Flagged") ?? false,
+    messageId: message.envelope?.messageId ?? null,
+    inReplyTo: message.envelope?.inReplyTo ?? null,
+    threadSubject: normalizeThreadSubject(subject),
+  };
+}
+
+function contactAddresses(values: Array<MessageAddressObject[] | undefined>) {
+  return values.flatMap((items) => items ?? []).filter((item): item is MessageAddressObject & { address: string } => Boolean(item.address));
+}
+
 async function resolveSpecialMailbox(
   client: ImapFlow,
   specialUse: "\\Archive" | "\\Drafts" | "\\Junk" | "\\Sent" | "\\Trash",
@@ -269,22 +295,106 @@ export async function listMessages(session: MailSession, folder: string, page: n
 
       const items = [];
       for await (const message of client.fetch(range, { uid: true, flags: true, envelope: true, internalDate: true }, { uid: useUid })) {
-        const from = message.envelope?.from?.[0];
-        items.push({
-          uid: message.uid,
-          sender: from?.name ?? from?.address ?? "Unknown sender",
-          email: from?.address ?? "",
-          subject: message.envelope?.subject ?? "(No subject)",
-          receivedAt: message.internalDate,
-          unread: !message.flags?.has("\\Seen"),
-          starred: message.flags?.has("\\Flagged") ?? false,
-        });
+        items.push(messageSummary(message));
       }
       return { messages: items.reverse(), total };
     } finally {
       lock.release();
     }
-  });
+  }, "list_messages");
+}
+
+export async function listThreadMessages(session: MailSession, folder: string, uid: number) {
+  return withImap(session, async (client) => {
+    const lock = await client.getMailboxLock(folder, { readOnly: true });
+    try {
+      const target = await client.fetchOne(uid, { uid: true, flags: true, envelope: true, internalDate: true }, { uid: true });
+      if (!target) return [];
+      const targetSummary = messageSummary(target);
+      if (!targetSummary.threadSubject || targetSummary.threadSubject === "(no subject)") return [targetSummary];
+      const matches = await client.search({ subject: targetSummary.threadSubject }, { uid: true });
+      if (!matches || !matches.length) return [targetSummary];
+      const candidates = matches.slice(-100);
+      const items: ReturnType<typeof messageSummary>[] = [];
+      for await (const message of client.fetch(candidates, { uid: true, flags: true, envelope: true, internalDate: true }, { uid: true })) {
+        const summary = messageSummary(message);
+        if (summary.threadSubject === targetSummary.threadSubject) items.push(summary);
+      }
+      return items.sort((left, right) => new Date(left.receivedAt ?? 0).getTime() - new Date(right.receivedAt ?? 0).getTime()).slice(-30);
+    } finally {
+      lock.release();
+    }
+  }, "list_thread_messages");
+}
+
+export async function listRecentContacts(session: MailSession, limit = 100) {
+  return withImap(session, async (client) => {
+    const folders = await client.list();
+    const inbox = folders.find((folder) => folder.path.toUpperCase() === "INBOX" || folder.specialUse?.toLowerCase() === "\\inbox")?.path;
+    const sent = findSpecialMailbox(folders, "\\Sent", SENT_NAMES);
+    const contacts = new Map<string, { name: string; email: string; seenAt: number }>();
+    const ownAddress = session.email.toLowerCase();
+
+    for (const path of [...new Set([inbox, sent].filter((value): value is string => Boolean(value)))]) {
+      const lock = await client.getMailboxLock(path, { readOnly: true });
+      try {
+        const mailbox = client.mailbox;
+        if (!mailbox || !mailbox.exists) continue;
+        const end = mailbox.exists;
+        const start = Math.max(1, end - 74);
+        for await (const message of client.fetch(`${start}:${end}`, { envelope: true, internalDate: true })) {
+          const addresses = contactAddresses([
+            message.envelope?.from,
+            message.envelope?.replyTo,
+            message.envelope?.to,
+            message.envelope?.cc,
+          ]);
+          const seenAt = new Date(message.internalDate ?? message.envelope?.date ?? 0).getTime();
+          for (const address of addresses) {
+            const email = address.address.trim();
+            const key = email.toLowerCase();
+            if (!key || key === ownAddress) continue;
+            const previous = contacts.get(key);
+            if (!previous || seenAt >= previous.seenAt) contacts.set(key, { name: address.name?.trim() ?? "", email, seenAt });
+          }
+        }
+      } finally {
+        lock.release();
+      }
+    }
+
+    return [...contacts.values()]
+      .sort((left, right) => right.seenAt - left.seenAt)
+      .slice(0, limit)
+      .map(({ name, email }) => ({ name, email }));
+  }, "list_recent_contacts");
+}
+
+export async function getMailboxQuota(session: MailSession) {
+  return withImap(session, async (client) => {
+    const quota = await client.getQuota("INBOX");
+    if (!quota) return null;
+
+    // ImapFlow 1.0.x declares `used` in its types, but some releases return
+    // `usage` at runtime. Normalize both shapes so Dovecot QUOTA works across
+    // those releases. The runtime also uses `message` for the MESSAGE resource.
+    const runtimeQuota = quota as typeof quota & {
+      storage?: { used?: number; usage?: number; limit?: number };
+      message?: { used?: number; usage?: number; limit?: number };
+      messages?: { used?: number; usage?: number; limit?: number };
+    };
+    const normalizeResource = (resource?: { used?: number; usage?: number; limit?: number }) => {
+      const used = resource?.used ?? resource?.usage;
+      const limit = resource?.limit;
+      return Number.isFinite(used) && Number.isFinite(limit) ? { used: used as number, limit: limit as number } : undefined;
+    };
+
+    return {
+      path: quota.path,
+      storage: normalizeResource(runtimeQuota.storage),
+      messages: normalizeResource(runtimeQuota.messages ?? runtimeQuota.message),
+    };
+  }, "get_mailbox_quota");
 }
 
 export async function getMessage(session: MailSession, folder: string, uid: number) {
@@ -499,16 +609,9 @@ async function deleteDraft(session: MailSession, draft?: { folder: string; uid: 
 }
 
 export async function sendMessage(session: MailSession, input: OutgoingMessageInput) {
-  const config = getServerConfig();
   const { compiled, rawMessage } = await compileMessage(session, input);
   const deliveryMessage = withoutBccHeader(rawMessage);
-  const transport = nodemailer.createTransport({ host: config.SMTP_HOST, port: config.SMTP_PORT, secure: config.SMTP_SECURE, requireTLS: !config.SMTP_SECURE, auth: { user: session.username ?? session.email, pass: session.password }, pool: true, maxConnections: 3 });
-  let result;
-  try {
-    result = await transport.sendMail({ envelope: compiled.envelope, raw: deliveryMessage });
-  } finally {
-    transport.close();
-  }
+  const result = await sendWithSmtp(session, { envelope: compiled.envelope, raw: deliveryMessage });
   let sentSaved = false;
   let sentFolder: string | null = null;
   try {
@@ -572,7 +675,7 @@ export async function removeDraft(session: MailSession, folder: string, uid: num
   await deleteDraft(session, { folder, uid });
 }
 
-export async function openAttachmentStream(session: MailSession, folder: string, uid: number, part: string) {
+async function openDownloadStream(session: MailSession, folder: string, uid: number, part?: string) {
   const client = await connectImap(session.username ?? session.email, session.email, session.password);
   const lock = await client.getMailboxLock(folder, { readOnly: true });
   try {
@@ -593,4 +696,12 @@ export async function openAttachmentStream(session: MailSession, folder: string,
     await closeStandaloneImap(client);
     throw error;
   }
+}
+
+export async function openAttachmentStream(session: MailSession, folder: string, uid: number, part: string) {
+  return openDownloadStream(session, folder, uid, part);
+}
+
+export async function openRawMessageStream(session: MailSession, folder: string, uid: number) {
+  return openDownloadStream(session, folder, uid);
 }

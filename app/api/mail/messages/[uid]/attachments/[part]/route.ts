@@ -9,20 +9,28 @@ function attachmentDisposition(filename: string) {
   return `attachment; filename="${safeAscii}"; filename*=UTF-8''${encoded}`;
 }
 
+function previewable(contentType: string) {
+  return /^(?:image\/(?:avif|gif|jpeg|png|webp)|application\/pdf|text\/plain)(?:;|$)/i.test(contentType);
+}
+
 export async function GET(request: Request, context: { params: Promise<{ uid: string; part: string }> }) {
   const session = await getSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   const { uid: uidValue, part } = await context.params;
   const uid = Number(uidValue);
-  const folder = new URL(request.url).searchParams.get("folder");
+  const url = new URL(request.url);
+  const folder = url.searchParams.get("folder");
   if (!folder || folder.length > 255 || !Number.isInteger(uid) || uid < 1 || !/^\d+(?:\.\d+)*$/.test(part)) return NextResponse.json({ error: "Invalid attachment" }, { status: 400 });
   const { content, meta } = await openAttachmentStream(session, folder, uid, part);
   const filename = meta.filename ?? "attachment";
+  const inline = url.searchParams.get("preview") === "1" && previewable(meta.contentType);
   return new Response(Readable.toWeb(content) as ReadableStream<Uint8Array>, {
     headers: {
       "Content-Type": meta.contentType || "application/octet-stream",
-      "Content-Disposition": attachmentDisposition(filename),
+      "Content-Disposition": inline ? "inline" : attachmentDisposition(filename),
       "Cache-Control": "private, no-store",
+      "Content-Security-Policy": "sandbox; default-src 'none'",
+      "X-Content-Type-Options": "nosniff",
     },
   });
 }

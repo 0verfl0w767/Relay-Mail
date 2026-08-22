@@ -103,3 +103,11 @@ export async function destroySession() {
   jar.delete(COOKIE_NAME);
   return id;
 }
+
+export async function checkSessionStore() {
+  const redis = redisClient();
+  if (!redis) return "memory" as const;
+  const response = await redis.ping();
+  if (response !== "PONG") throw new Error("Redis health check failed");
+  return "redis" as const;
+}
