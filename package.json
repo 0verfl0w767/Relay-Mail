@@ -9,7 +9,7 @@
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
-    "imapflow": "^1.0.195",
+    "imapflow": "^1.7.3",
     "ioredis": "^5.7.0",
     "lucide-react": "^0.468.0",
     "mailparser": "^3.9.15",
