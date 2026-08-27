@@ -30,7 +30,7 @@
     "@types/react-dom": "^19.0.0",
     "@types/sanitize-html": "^2.16.0",
     "tailwindcss": "^4.1.0",
-    "typescript": "^5.9.0"
+    "typescript": "^7.0.2"
   },
   "overrides": {
     "deepmerge-ts": "^8.0.0"
